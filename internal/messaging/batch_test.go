@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -243,5 +244,70 @@ func TestMarshalEnvelopeArray_Empty(t *testing.T) {
 	}
 	if string(out) != "[]" {
 		t.Errorf("MarshalEnvelopeArray(nil) = %q, want %q", out, "[]")
+	}
+}
+
+// TestMarshalEnvelopeArray_BytesIdenticalAndRoundTrip pins the single-buffer
+// assembly: byte-identical to the per-element MarshalEnvelope join, the empty
+// contract, and a clean wire round-trip through the splitter/parser.
+func TestMarshalEnvelopeArray_BytesIdenticalAndRoundTrip(t *testing.T) {
+	envs := []*MessageEnvelope{
+		{
+			MessageID: "m-1", TraceID: "t-1", Source: "svc-a", Destination: "svc-b",
+			Method: "test", Type: "response", Timestamp: 1700000000,
+			Payload: []byte(`{"result":"ok"}`),
+		},
+		{
+			MessageID: "m-2", TraceID: "t-2", Source: "svc-a", Destination: "svc-b",
+			Method: "test", HTTPMethod: "POST", Type: "response", Timestamp: 1700000001,
+			Payload: []byte(`{"nested":{"a":[1,2,3]}}`),
+		},
+	}
+
+	got, err := MarshalEnvelopeArray(envs)
+	if err != nil {
+		t.Fatalf("MarshalEnvelopeArray: %v", err)
+	}
+
+	// Byte-identical to the per-element join.
+	want := []byte{'['}
+	for i, env := range envs {
+		if i > 0 {
+			want = append(want, ',')
+		}
+		b, err := env.MarshalEnvelope()
+		if err != nil {
+			t.Fatalf("MarshalEnvelope: %v", err)
+		}
+		want = append(want, b...)
+	}
+	want = append(want, ']')
+	if !bytes.Equal(got, want) {
+		t.Fatalf("output differs from per-element join:\n got %s\nwant %s", got, want)
+	}
+
+	empty, err := MarshalEnvelopeArray(nil)
+	if err != nil || string(empty) != "[]" {
+		t.Fatalf("empty batch: got %q, err %v", empty, err)
+	}
+
+	elements, err := SplitTopLevelArray(got)
+	if err != nil {
+		t.Fatalf("SplitTopLevelArray: %v", err)
+	}
+	if len(elements) != len(envs) {
+		t.Fatalf("split yielded %d elements, want %d", len(elements), len(envs))
+	}
+	for i, elem := range elements {
+		env, err := ParseEnvelope(elem)
+		if err != nil {
+			t.Fatalf("ParseEnvelope element %d: %v", i, err)
+		}
+		if env.MessageID != envs[i].MessageID || env.HTTPMethod != envs[i].HTTPMethod {
+			t.Fatalf("element %d round-trip mismatch: %+v", i, env)
+		}
+		if !bytes.Equal(env.Payload, envs[i].Payload) {
+			t.Fatalf("element %d payload mismatch: %s", i, env.Payload)
+		}
 	}
 }

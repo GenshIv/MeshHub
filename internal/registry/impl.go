@@ -22,21 +22,6 @@ type RegistryImpl struct {
 	maxServices            int // Maximum number of distinct services (0 = unlimited)
 	maxInstancesPerService int // Maximum instances per service (0 = unlimited)
 	maxTotalInstances      int // Maximum total instances across all services (0 = unlimited)
-
-	// Test hooks for deterministic concurrency testing.
-	// When set, ValidateAndDeliverResponse pauses after validation but before
-	// executing the delivery callback, allowing tests to force specific race outcomes.
-	deliveryPauseCh  chan struct{} // Signal to pause after validation in ValidateAndDeliverResponse
-	deliveryResumeCh chan struct{} // Signal to resume delivery after pause
-
-	// unhealthyHook, when set, is invoked for every instance the background
-	// heartbeat checker transitions to StateUnhealthy (a silent death — the
-	// instance stopped heartbeating, it was not gracefully deregistered). The
-	// listener (the messaging layer, wired in core) uses it to release request
-	// legs pinned to the now-dead responder so they fail fast instead of
-	// blocking forever. It is set once before Start and never mutated after,
-	// so the heartbeat goroutine can read it without a lock.
-	unhealthyHook func(serviceID, instanceID string, generation uint64)
 }
 
 // RegistryOption is a functional option for configuring the Registry.
@@ -71,17 +56,6 @@ func NewRegistry(heartbeatTimeout time.Duration, opts ...RegistryOption) *Regist
 		opt(r)
 	}
 	return r
-}
-
-// SetUnhealthyHook registers the callback invoked for every instance the
-// background heartbeat checker marks StateUnhealthy. It must be called before
-// Start (the heartbeat goroutine reads the hook without a lock; the `go`
-// statement in Start establishes the happens-before edge that makes the hook
-// visible). Passing nil clears it. The hook is invoked outside the registry
-// lock, once per transition, with the instance's identity and current
-// generation.
-func (r *RegistryImpl) SetUnhealthyHook(fn func(serviceID, instanceID string, generation uint64)) {
-	r.unhealthyHook = fn
 }
 
 // Start begins the background heartbeat checker.
@@ -453,47 +427,6 @@ func (r *RegistryImpl) Heartbeat(serviceID, instanceID string, generation uint64
 	return nil
 }
 
-// ValidateAndDeliverResponse atomically validates the registration identity and
-// executes the response delivery callback under the Registry lock. This eliminates
-// the TOCTOU race between generation validation and PendingRequest completion.
-func (r *RegistryImpl) ValidateAndDeliverResponse(serviceID, instanceID string, generation uint64, fn func() bool) bool {
-	r.mu.RLock()
-
-	instances, ok := r.services[serviceID]
-	if !ok {
-		r.mu.RUnlock()
-		return false
-	}
-
-	info, ok := instances[instanceID]
-	if !ok || info.Generation != generation {
-		r.mu.RUnlock()
-		return false
-	}
-
-	// Validation succeeded — execute delivery under Registry lock.
-	// Test hook: pause here to allow tests to force specific race outcomes.
-	if r.deliveryPauseCh != nil {
-		r.deliveryPauseCh <- struct{}{} // Signal that validation is complete
-		<-r.deliveryResumeCh            // Wait for test to signal resume
-	}
-
-	result := fn()
-	r.mu.RUnlock()
-	return result
-}
-
-// SetDeliveryPauseHook configures a test hook that pauses ValidateAndDeliverResponse
-// after generation validation but before executing the delivery callback. This allows
-// tests to force specific race outcomes by performing other operations during the pause.
-// Pass nil for both channels to disable the hook.
-func (r *RegistryImpl) SetDeliveryPauseHook(pauseCh, resumeCh chan struct{}) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.deliveryPauseCh = pauseCh
-	r.deliveryResumeCh = resumeCh
-}
-
 // checkHeartbeats runs a background loop that checks for stale heartbeats.
 func (r *RegistryImpl) checkHeartbeats() {
 	defer close(r.doneCh)
@@ -518,20 +451,10 @@ func (r *RegistryImpl) checkHeartbeats() {
 }
 
 // checkStaleHeartbeats marks instances with overdue heartbeats as unhealthy.
-// Instances that transition to unhealthy in this pass are collected and the
-// unhealthy hook is fired for each after the registry lock is released: the
-// listener (messaging) takes its own locks to cancel in-flight legs, and
-// calling it while holding r.mu could invert lock ordering. CancelByInstance
-// only touches StatePending legs and is idempotent, so firing after the unlock
-// is safe even if a leg completes or is cancelled by another path meanwhile.
+// Unhealthy instances drop out of routing; in-flight pushes to a silently dead
+// instance fail on their own at the transport layer (connection refused or the
+// push deadline), so no release callback is needed.
 func (r *RegistryImpl) checkStaleHeartbeats() {
-	type transition struct {
-		serviceID  string
-		instanceID string
-		generation uint64
-	}
-	var newlyUnhealthy []transition
-
 	r.mu.Lock()
 	now := time.Now()
 	for serviceID, instances := range r.services {
@@ -540,7 +463,6 @@ func (r *RegistryImpl) checkStaleHeartbeats() {
 			if info.State != StateUnhealthy && now.Sub(info.LastHeartbeat) > r.heartbeatTimeout {
 				info.State = StateUnhealthy
 				changed = true
-				newlyUnhealthy = append(newlyUnhealthy, transition{serviceID, info.InstanceID, info.Generation})
 			}
 		}
 		if changed {
@@ -548,10 +470,4 @@ func (r *RegistryImpl) checkStaleHeartbeats() {
 		}
 	}
 	r.mu.Unlock()
-
-	if r.unhealthyHook != nil {
-		for _, t := range newlyUnhealthy {
-			r.unhealthyHook(t.serviceID, t.instanceID, t.generation)
-		}
-	}
 }

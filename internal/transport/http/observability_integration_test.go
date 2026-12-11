@@ -189,16 +189,16 @@ func newChainLoggingTestServer(t *testing.T, coreInstance core.Core, buf *bytes.
 	mux.HandleFunc("/v1/services/register", server.handleRegister)
 	mux.HandleFunc("/v1/services/heartbeat", server.handleHeartbeat)
 	mux.HandleFunc("/v1/messages/request", server.handleMessageRequest)
-	mux.HandleFunc("/v1/messages/response", server.handleMessageResponse)
 	mux.HandleFunc("/v1/messages/poll", server.handlePollQueue)
 
 	return httptest.NewServer(mux)
 }
 
-// bringHealthy registers a service instance (with the methods it serves) and
-// heartbeats it with the assigned generation, bringing it to the healthy state
-// the poll handler and the method router require.
-func bringHealthy(t *testing.T, baseURL, serviceID, instanceID string, methods ...string) {
+// bringHealthy registers a service instance (with the methods it serves and an
+// optional push address) and heartbeats it with the assigned generation,
+// bringing it to the healthy state the method router and the push path require.
+// An empty address registers a sender-only instance with no push target.
+func bringHealthy(t *testing.T, baseURL, serviceID, instanceID, address string, methods ...string) {
 	t.Helper()
 	methodsJSON := "[]"
 	if len(methods) > 0 {
@@ -209,6 +209,9 @@ func bringHealthy(t *testing.T, baseURL, serviceID, instanceID string, methods .
 		methodsJSON = "[" + strings.Join(quoted, ",") + "]"
 	}
 	regBody := fmt.Sprintf(`{"service_id":%q,"instance_id":%q,"methods":%s}`, serviceID, instanceID, methodsJSON)
+	if address != "" {
+		regBody = fmt.Sprintf(`{"service_id":%q,"instance_id":%q,"address":%q,"methods":%s}`, serviceID, instanceID, address, methodsJSON)
+	}
 	regResp, err := http.Post(baseURL+"/v1/services/register", "application/json", strings.NewReader(regBody))
 	if err != nil {
 		t.Fatalf("register %s/%s failed: %v", serviceID, instanceID, err)
@@ -238,10 +241,13 @@ func bringHealthy(t *testing.T, baseURL, serviceID, instanceID string, methods .
 }
 
 // TestObservability_ChainLoggingThroughRealTransport models correct TraceID
-// semantics end-to-end through the real HTTP path:
+// semantics end-to-end through the real HTTP path under the push model:
 //
-//   - one request cycle carries one unique TraceID, and every record logged
-//     for that cycle (request, poll, response) carries that same ID;
+//   - one request cycle carries one unique TraceID. The cycle is a single
+//     synchronous exchange: the sender's POST is pushed to the destination and
+//     answered inline, so the transport logs exactly one http.request record
+//     for the cycle, carrying that TraceID (there is no separate poll or
+//     response leg to log — the response returns on the request's own call);
 //   - after the cycle completes the service forgets the ID: the next
 //     independent request gets its own new TraceID and is never merged into
 //     the previous trace's group.
@@ -262,120 +268,31 @@ func TestObservability_ChainLoggingThroughRealTransport(t *testing.T) {
 	server := newChainLoggingTestServer(t, coreInstance, buf, processor)
 	defer server.Close()
 
-	// Both endpoints must be registered and healthy before a chain can flow;
-	// svc-b must serve the "calculate" method the request targets.
-	bringHealthy(t, server.URL, "svc-a", "inst-a", "calculate")
-	bringHealthy(t, server.URL, "svc-b", "inst-b", "calculate")
+	// svc-b must be a live push target: the request from svc-a is pushed to
+	// its registered address, so it points at a real responder that answers
+	// inline. svc-a is only a sender and needs no address.
+	responder := newPushTestResponder(t)
+	bringHealthy(t, server.URL, "svc-a", "inst-a", "", "calculate")
+	bringHealthy(t, server.URL, "svc-b", "inst-b", responder.url, "calculate")
 
-	// runCycle drives one complete request cycle: svc-a sends a request
-	// carrying the given TraceID; svc-b polls (the delivered message carries
-	// the ID) and posts the response back; the blocking request POST completes
-	// with the delivered response. The request POST is cancellable so a
-	// failure path can unblock the handler before the server closes —
-	// otherwise server.Close would wait for a request that can never complete.
 	client := &http.Client{Timeout: 15 * time.Second}
+	// runCycle drives one complete request cycle: svc-a sends a request
+	// carrying the given TraceID; the hub pushes it to svc-b's responder and
+	// returns the inline answer on the same call. Under the push model there
+	// is no separate poll or response leg — one synchronous POST, one answer.
 	runCycle := func(traceID, messageID string) {
 		t.Helper()
 		requestBody := fmt.Sprintf(
 			`{"message_id":%q,"trace_id":%q,"source":"svc-a","destination":"svc-b","type":"request","method":"calculate","timestamp":%d,"payload":{"x":1}}`,
 			messageID, traceID, time.Now().UnixMilli())
-		reqCtx, reqCancel := context.WithCancel(context.Background())
-		defer reqCancel()
-		type result struct {
-			status int
-			err    error
-		}
-		done := make(chan result, 1)
-		go func() {
-			req, err := http.NewRequestWithContext(reqCtx, "POST", server.URL+"/v1/messages/request", strings.NewReader(requestBody))
-			if err != nil {
-				done <- result{err: err}
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				done <- result{err: err}
-				return
-			}
-			defer resp.Body.Close()
-			io.Copy(io.Discard, resp.Body)
-			done <- result{status: resp.StatusCode}
-		}()
-
-		// svc-b polls for the delivered message. Since the T-1 fix (2026-12-05)
-		// MeshHub's instance queue wakes blocked waiters on enqueue, so a
-		// single poll normally retrieves the message. The retrying short-poll
-		// loop is kept anyway: a real client must tolerate 408s regardless,
-		// and this test should not depend on the wakeup mechanism.
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			pollResp, err := client.Get(server.URL + "/v1/messages/poll?service_id=svc-b&instance_id=inst-b&timeout=150ms")
-			if err != nil {
-				reqCancel()
-				t.Fatalf("poll failed: %v", err)
-			}
-			pollBody, _ := io.ReadAll(pollResp.Body)
-			pollResp.Body.Close()
-			if pollResp.StatusCode == http.StatusOK {
-				break
-			}
-			if pollResp.StatusCode != http.StatusRequestTimeout {
-				reqCancel()
-				select {
-				case res := <-done:
-					t.Fatalf("poll: status %d, body %s (request POST already finished: status %d, err %v)", pollResp.StatusCode, pollBody, res.status, res.err)
-				default:
-					t.Fatalf("poll: status %d, body %s (request POST still in flight)", pollResp.StatusCode, pollBody)
-				}
-			}
-			if time.Now().After(deadline) {
-				reqCancel()
-				select {
-				case res := <-done:
-					t.Fatalf("message for %s never delivered to poll within 5s (request POST: status %d, err %v)", traceID, res.status, res.err)
-				default:
-					t.Fatalf("message for %s never delivered to poll within 5s (request POST still in flight)", traceID)
-				}
-			}
-		}
-
-		// svc-b posts the response back: same TraceID, parent = the request's
-		// message ID, swapped source/destination, same method.
-		responseBody := fmt.Sprintf(
-			`{"message_id":%q,"parent_id":%q,"trace_id":%q,"source":"svc-b","destination":"svc-a","type":"response","method":"calculate","timestamp":%d,"payload":{}}`,
-			"resp-"+messageID, messageID, traceID, time.Now().UnixMilli())
-		respReq, err := http.NewRequest("POST", server.URL+"/v1/messages/response", strings.NewReader(responseBody))
+		resp, err := client.Post(server.URL+"/v1/messages/request", "application/json", strings.NewReader(requestBody))
 		if err != nil {
-			reqCancel()
-			t.Fatalf("response request build failed: %v", err)
+			t.Fatalf("request cycle %s: POST failed: %v", traceID, err)
 		}
-		respReq.Header.Set("Content-Type", "application/json")
-		respResp, err := client.Do(respReq)
-		if err != nil {
-			reqCancel()
-			t.Fatalf("response POST failed: %v", err)
-		}
-		respBody, _ := io.ReadAll(respResp.Body)
-		respResp.Body.Close()
-		if respResp.StatusCode != http.StatusOK {
-			reqCancel()
-			t.Fatalf("response POST: status %d, body %s", respResp.StatusCode, respBody)
-		}
-
-		select {
-		case res := <-done:
-			if res.err != nil {
-				reqCancel()
-				t.Fatalf("request cycle %s: %v", traceID, res.err)
-			}
-			if res.status != http.StatusOK {
-				reqCancel()
-				t.Fatalf("request cycle %s: status %d, want 200", traceID, res.status)
-			}
-		case <-time.After(5 * time.Second):
-			reqCancel()
-			t.Fatalf("request cycle %s did not complete", traceID)
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request cycle %s: status %d, want 200, body %s", traceID, resp.StatusCode, body)
 		}
 	}
 
@@ -385,19 +302,21 @@ func TestObservability_ChainLoggingThroughRealTransport(t *testing.T) {
 	// it carries its own new TraceID and must never merge into chain-1's group.
 	runCycle("trace-independent-1", "msg-independent-1")
 
-	// The sink is asynchronous; wait for both cycles' records to arrive.
-	waitFor(t, "3 records per cycle in the processor", func() bool {
-		return len(processor.ByTrace("trace-chain-1")) == 3 &&
-			len(processor.ByTrace("trace-independent-1")) == 3
+	// The sink is asynchronous; wait for both cycles' records to arrive. Each
+	// cycle logs exactly one http.request record under the push model.
+	waitFor(t, "one http.request record per cycle in the processor", func() bool {
+		return len(processor.ByTrace("trace-chain-1")) == 1 &&
+			len(processor.ByTrace("trace-independent-1")) == 1
 	})
 
 	// Every record of a cycle carries that cycle's TraceID, and the logged set
-	// is exactly {http.request, http.poll, http.response} — the chain of the
-	// request, its delivery, and its response under one ID.
+	// is exactly {http.request} — under the push model the whole exchange is
+	// one synchronous call, so it is one record, not a request/poll/response
+	// chain.
 	for _, traceID := range []string{"trace-chain-1", "trace-independent-1"} {
 		recs := processor.ByTrace(traceID)
-		if len(recs) != 3 {
-			t.Fatalf("ByTrace(%s) = %d records, want 3", traceID, len(recs))
+		if len(recs) != 1 {
+			t.Fatalf("ByTrace(%s) = %d records, want 1", traceID, len(recs))
 		}
 		events := map[string]bool{}
 		for _, rec := range recs {
@@ -406,8 +325,8 @@ func TestObservability_ChainLoggingThroughRealTransport(t *testing.T) {
 			}
 			events[rec.Event] = true
 		}
-		if len(events) != 3 || !events["http.request"] || !events["http.poll"] || !events["http.response"] {
-			t.Errorf("ByTrace(%s) events = %v, want {http.request http.poll http.response}", traceID, events)
+		if len(events) != 1 || !events["http.request"] {
+			t.Errorf("ByTrace(%s) events = %v, want {http.request}", traceID, events)
 		}
 	}
 

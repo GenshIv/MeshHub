@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -46,15 +47,45 @@ type CoreOption func(*coreConfig)
 
 // coreConfig holds the tunable startup parameters of a Core.
 type coreConfig struct {
-	heartbeatTimeout time.Duration
+	heartbeatTimeout    time.Duration
+	maxInflightRequests int
+	pushDeliveryTimeout time.Duration
+	pushHTTPClient      *http.Client
 }
 
 // WithHeartbeatTimeout overrides the registry heartbeat timeout: how long an
 // instance may go without a heartbeat before the registry marks it unhealthy
-// and releases the request legs pinned to it. The default is 30s. It exists so
-// tests can exercise the silent-death release path without waiting 30s.
+// and the router stops selecting it for pushes. The default is 30s. It exists
+// so tests can exercise the unhealthy path without waiting 30s.
 func WithHeartbeatTimeout(d time.Duration) CoreOption {
 	return func(c *coreConfig) { c.heartbeatTimeout = d }
+}
+
+// WithMaxInflightRequests overrides the size of the request path's in-flight
+// capacity array: the fixed set of slots a synchronous push may hold at once.
+// A request arriving when the array is full is rejected with capacity_exhausted
+// — the only structural backpressure on the request path. Values <= 0 leave
+// the messaging default in place.
+func WithMaxInflightRequests(n int) CoreOption {
+	return func(c *coreConfig) { c.maxInflightRequests = n }
+}
+
+// WithPushDeliveryTimeout overrides the backstop on how long a single push
+// waits for the destination's answer before failing the exchange with
+// delivery_timeout. The sender's own context deadline always governs first.
+// Values <= 0 leave the messaging default in place. (Note: passing 0 to the
+// messaging layer disables the backstop entirely; core treats it as unset.)
+func WithPushDeliveryTimeout(d time.Duration) CoreOption {
+	return func(c *coreConfig) { c.pushDeliveryTimeout = d }
+}
+
+// WithPushHTTPClient overrides the HTTP client the hub uses for destination
+// pushes. A nil value keeps the messaging-layer default (pooled connections,
+// bounded dial). Deployments that terminate TLS at a proxy with an internal
+// CA, or that need a custom transport for the push direction, inject their
+// client here.
+func WithPushHTTPClient(c *http.Client) CoreOption {
+	return func(cfg *coreConfig) { cfg.pushHTTPClient = c }
 }
 
 // NewCore creates a new Core instance with an in-memory Registry, Router, and Messaging.
@@ -70,15 +101,26 @@ func NewCore(opts ...CoreOption) *CoreImpl {
 		registry.WithMaxInstancesPerService(100),
 		registry.WithMaxTotalInstances(10000))
 	rtr := router.NewRouter(reg)
-	// Pass registry as the generation provider to messaging (sole authority)
-	msg := messaging.NewMessaging(rtr, 1000, reg,
-		messaging.WithMemoryBudget(536870912), // 512 MB aggregate memory budget
-		messaging.WithMaxPendingRequests(10000))
-	// When the heartbeat checker marks a silently-dead instance unhealthy,
-	// release the request legs pinned to it (MessagingImpl.HandleInstanceUnhealthy)
-	// so they fail fast instead of blocking on a responder that may never answer.
-	// Set before Start so the heartbeat goroutine observes the hook.
-	reg.SetUnhealthyHook(msg.HandleInstanceUnhealthy)
+	// Pass registry as the generation provider to messaging (sole authority).
+	// The request path is a synchronous push bounded by the in-flight capacity
+	// array and a delivery-timeout backstop; pub/sub keeps its aggregate
+	// event-queue memory budget.
+	msgOpts := []messaging.MessagingOption{
+		messaging.WithMemoryBudget(536870912), // 512 MB aggregate pub/sub memory budget
+	}
+	// Only forward the request-path knobs when set. A zero would disable the
+	// messaging-layer defaults (WithPushDeliveryTimeout(0) turns the backstop
+	// off), so 0 means "unset" here and the messaging default applies.
+	if cfg.maxInflightRequests > 0 {
+		msgOpts = append(msgOpts, messaging.WithMaxInflightRequests(cfg.maxInflightRequests))
+	}
+	if cfg.pushDeliveryTimeout > 0 {
+		msgOpts = append(msgOpts, messaging.WithPushDeliveryTimeout(cfg.pushDeliveryTimeout))
+	}
+	if cfg.pushHTTPClient != nil {
+		msgOpts = append(msgOpts, messaging.WithPushHTTPClient(cfg.pushHTTPClient))
+	}
+	msg := messaging.NewMessaging(rtr, 1000, reg, msgOpts...)
 	// Create credential store with 24-hour grace period (approved in Stage 8.1.6)
 	creds := auth.NewCredentialStore(24*time.Hour, reg)
 	return &CoreImpl{
@@ -151,8 +193,10 @@ func (c *CoreImpl) Stop(ctx context.Context) error {
 	c.shutdownCompleteCh = completeCh
 	c.mu.Unlock()
 
-	// Signal all pending operations to wake up (unblocks SendRequest waits)
-	// This must happen before waiting for in-flight operations to avoid deadlock.
+	// Shut down messaging: pub/sub queues are drained and poller channels
+	// closed. In-flight request pushes complete or fail on their own — the
+	// synchronous push call carries its own outcome. This must happen before
+	// waiting for in-flight operations to avoid deadlock.
 	c.messaging.Shutdown()
 
 	// Wait for all admitted operations to finish their component mutations
@@ -247,28 +291,18 @@ func (c *CoreImpl) HandleIncoming(ctx context.Context, msg *messaging.MessageEnv
 	// Stage 4: Route and deliver messages
 	switch msg.Type {
 	case "request":
-		// Send request through the messaging layer. Errors are passed through
-		// with their original types (*messaging.DeliveryError, *router.RoutingError)
-		// so the transport layer can map them to their specific wire codes
-		// (507 queue_full, 408 timeout, 404 not_found, ...). Flattening them
-		// into a generic internal error would hide backpressure and routing
-		// failures from clients (finding E-1 — fixed 2026-12-07).
+		// Send request through the messaging layer (synchronous push). Errors
+		// are passed through with their original types
+		// (*messaging.DeliveryError, *router.RoutingError) so the transport
+		// layer can map them to their specific wire codes (502 delivery_failed,
+		// 503 capacity_exhausted, 504 delivery_timeout, 404 not_found, ...).
+		// Flattening them into a generic internal error would hide backpressure
+		// and routing failures from clients (finding E-1 — fixed 2026-12-07).
 		result, err := c.messaging.SendRequest(ctx, msg)
 		if err != nil {
 			return nil, err
 		}
 		return result, nil
-
-	case "response":
-		// Deliver response to waiting request
-		if !c.messaging.DeliverResponse(msg) {
-			return nil, &CoreError{
-				Code:    ErrInternal,
-				Message: fmt.Sprintf("failed to deliver response for parent_id=%s", msg.ParentID),
-			}
-		}
-		// Response delivery is synchronous - no result envelope returned
-		return nil, nil
 
 	case "event":
 		// Events use topic-based routing (Stage 5)
@@ -300,27 +334,22 @@ func (c *CoreImpl) HandleIncoming(ctx context.Context, msg *messaging.MessageEnv
 // HandleIncomingBatch processes a batch of request envelopes with
 // all-or-nothing admission. Phases:
 //
-//  1. Validate every envelope (type, required fields, http_method, auth,
-//     unique message_id within the batch) — before any side effect. The
-//     pending registry is keyed by message_id, so duplicates inside one
-//     batch would silently corrupt correlation (finding E-4).
+//  1. Validate every envelope (type, required fields, http_method, auth) —
+//     before any side effect. MessageIDs are informational only: they are
+//     not correlation keys anywhere on the request path, so duplicates
+//     (even within one batch) are harmless and each leg correlates through
+//     its own synchronous push call.
 //  2. Route every destination exactly once (read-only) and KEEP the
 //     results: a target without healthy instances fails the batch before
-//     anything is enqueued, and the resolved routes are handed to the batch
+//     anything is pushed, and the resolved routes are handed to the batch
 //     pipeline instead of being recomputed per leg.
-//  3. messaging.SendRequestBatch — the batch-native pipeline: budget,
-//     admission and pending registration for the whole batch are resolved
-//     with O(1) lock acquisitions before any enqueue, then each leg (queue
-//     acquire → enqueue → wait) runs in its own goroutine. The first
-//     failure cancels the siblings; the batch returns the first error.
+//  3. messaging.SendRequestBatch — the batch-native pipeline: each leg is a
+//     full synchronous push (route → capacity slot → HTTP push) executed in
+//     its own pool worker; the first failure cancels the siblings and the
+//     batch returns that error.
 //
-// Edge case (documented, not rolled back): budget and admission rejections
-// happen in prepare, before any enqueue, so they roll the whole batch back
-// cleanly. Only acquire/enqueue-time failures can orphan already-enqueued
-// siblings — their late responses are dropped by the cancelled pending
-// entries. The messaging layer has no dequeue API and none is introduced.
-//
-// On success the response envelopes are returned in input order.
+// Externally synchronous, internally parallel. On success the response
+// envelopes are returned in input order.
 func (c *CoreImpl) HandleIncomingBatch(ctx context.Context, msgs []*messaging.MessageEnvelope) ([]*messaging.MessageEnvelope, error) {
 	if len(msgs) == 0 {
 		return nil, &ValidationError{Field: "batch", Message: "batch is empty"}
@@ -334,7 +363,6 @@ func (c *CoreImpl) HandleIncomingBatch(ctx context.Context, msgs []*messaging.Me
 	defer c.complete()
 
 	// Phase 1: validate everything before any side effect.
-	seen := make(map[string]struct{}, len(msgs))
 	for i, msg := range msgs {
 		if msg == nil {
 			return nil, &ValidationError{Field: "batch", Message: fmt.Sprintf("nil envelope at index %d", i)}
@@ -354,10 +382,6 @@ func (c *CoreImpl) HandleIncomingBatch(ctx context.Context, msgs []*messaging.Me
 		if err := validateAuth(msg); err != nil {
 			return nil, err
 		}
-		if _, dup := seen[msg.MessageID]; dup {
-			return nil, &ValidationError{Field: "message_id", Message: "duplicate message_id in batch"}
-		}
-		seen[msg.MessageID] = struct{}{}
 	}
 
 	// Phase 2: resolve every route exactly once (read-only). Routing errors
@@ -369,9 +393,9 @@ func (c *CoreImpl) HandleIncomingBatch(ctx context.Context, msgs []*messaging.Me
 		return nil, err
 	}
 
-	// Phase 3: batch-native pipeline — prepare (budget/admission/pending,
-	// O(1) lock acquisitions for the whole batch) then parallel fan-out;
-	// the first leg failure cancels the siblings.
+	// Phase 3: batch-native pipeline — each leg claims an in-flight capacity
+	// slot and pushes synchronously; legs fan out in parallel through the
+	// fixed worker pool and the first leg failure cancels the siblings.
 	return c.messaging.SendRequestBatch(ctx, msgs, routes)
 }
 
@@ -603,32 +627,6 @@ func (c *CoreImpl) EnsureQueueAndGetGeneration(serviceID, instanceID string) (ui
 	return c.messaging.EnsureQueueAndGetGeneration(serviceID, instanceID)
 }
 
-// DeliverResponse delivers a response back to the waiting request.
-// A delivered response commits state to the pending registry, so it is
-// admitted like every other state-changing operation — the matching
-// deferred complete() keeps inFlight balanced and lets Stop() wait for
-// it before tearing down components.
-func (c *CoreImpl) DeliverResponse(msg *messaging.MessageEnvelope) bool {
-	if !c.admit() {
-		return false
-	}
-	defer c.complete()
-
-	return c.messaging.DeliverResponse(msg)
-}
-
-// DeliverResponseWithAuth delivers a response with principal validation.
-// Same lifecycle as DeliverResponse: admitted before any state-changing work,
-// with the matching deferred complete().
-func (c *CoreImpl) DeliverResponseWithAuth(msg *messaging.MessageEnvelope, serviceID, instanceID string) bool {
-	if !c.admit() {
-		return false
-	}
-	defer c.complete()
-
-	return c.messaging.DeliverResponseWithAuth(msg, serviceID, instanceID)
-}
-
 // TotalQueueDepth returns the sum of queued messages across all active instance
 // queues. Concrete (non-interface) accessor, read at scrape time by the
 // metrics layer; callers type-assert this method on the interface-typed core.
@@ -799,10 +797,6 @@ func validateMessageType(msg *messaging.MessageEnvelope) error {
 	case "request":
 		if msg.Method == "" {
 			return &ValidationError{Field: "method", Message: "method is required for request messages"}
-		}
-	case "response":
-		if msg.Method == "" {
-			return &ValidationError{Field: "method", Message: "method is required for response messages"}
 		}
 	case "event":
 		if msg.Topic == "" {

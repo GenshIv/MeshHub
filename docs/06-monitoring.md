@@ -22,15 +22,15 @@ auth phase** — firewall it or expose it only on a private interface.
 | `meshhub_active_http_requests` | Gauge | — | In-flight requests |
 | `meshhub_long_poll_requests_active` | Gauge | — | Long-poll requests currently waiting |
 | `meshhub_long_poll_timeouts_total` | Counter | — | Polls completed with 408 (window expired empty); client cancellations (499) do **not** increment it |
-| `meshhub_queue_depth` | Gauge | — | Scrape-time snapshot: total **pub/sub events** queued across live instance queues (the request path never queues — it rejects with `503 destination_busy`); 0 after clean shutdown |
+| `meshhub_queue_depth` | Gauge | — | Scrape-time snapshot: total **pub/sub events** queued across live instance queues (the request path never queues — it pushes, and a full in-flight capacity array rejects with `503 capacity_exhausted`); 0 after clean shutdown |
 | `meshhub_pubsub_events_delivered_total` | Counter | — | Subscriber copies **enqueued** by publish fan-out (enqueue attempts, not acknowledged processing) |
 | `meshhub_pubsub_events_failed_total` | Counter | — | Fan-out enqueues that failed (e.g. queue full); a partial fan-out can increment both counters |
 | `meshhub_admission_rejections_total` | Counter | — | Requests refused by the core admission gate (503 `not_ready` during startup/shutdown) |
 
 **Route labels** are bounded by design (no service/instance/topic/message/
 trace IDs — cardinality is capped): exact labels for
-`/v1/messages/request`, `/v1/messages/response`, `/v1/messages/poll`,
-`/v1/messages/publish`, `/health*` (all three health paths share the
+`/v1/messages/request`, `/v1/messages/poll`, `/v1/messages/publish`,
+`/health*` (all three health paths share the
 `/health` label); prefixes `/v1/services*` → `/v1/services`, `/v1/topics*` →
 `/v1/topics`, `/v1/auth/*` → `/v1/auth/{path}`; everything else → `other`.
 Labeled vectors emit **zero series until the first matching request**.
@@ -39,9 +39,9 @@ Labeled vectors emit **zero series until the first matching request**.
 
 | Signal | Alert basis | Interpretation |
 |--------|-------------|----------------|
-| Server errors | `rate(meshhub_http_requests_total{status_class="5xx"}[5m])` | Request-path failures carry typed codes (503/404/408/499); a sustained `destination_busy` share means hot destinations need more instances; 500 here means a genuinely unexpected failure |
+| Server errors | `rate(meshhub_http_requests_total{status_class="5xx"}[5m])` | Request-path failures carry typed codes (502/503/504/404/408/499); a sustained `capacity_exhausted` share means in-flight capacity is the bottleneck (raise it or spread load); a sustained `delivery_failed`/`delivery_timeout` share means destinations are unreachable or too slow; 500 here means a genuinely unexpected failure |
 | Admission refusals | `rate(meshhub_admission_rejections_total[5m])` | Hub is starting up or draining |
-| Consumer starvation | `rate(meshhub_long_poll_timeouts_total[10m])` | Polls returning 408 = no request or event for the whole window — consumers idle or destination services absent |
+| Consumer starvation | `rate(meshhub_long_poll_timeouts_total[10m])` | Polls returning 408 = no event for the whole window — consumers idle or publishers absent |
 | Fan-out failures | `meshhub_pubsub_events_failed_total` vs `_delivered_total` | Subscribers' queues full — backpressure on the pub/sub path |
 | Latency | p95/p99 of `meshhub_http_request_duration_seconds` per route | Long-poll waits dominate the upper buckets; interpret together with `meshhub_long_poll_requests_active` |
 
@@ -94,6 +94,7 @@ readiness probes (no manifests ship with the repo).
 | RemoteAddr | `remote_addr` | auth observation |
 | Source / Destination | `source` / `destination` | envelope from/to, preserved exactly |
 | Error | `error` | always sanitized (stack frames stripped, capped at 256 bytes) |
+| BatchSize | `batch_size` | batch calls: envelopes multiplexed in the one HTTP call. A batch emits **one `http.request` record per envelope** (each with its own `trace_id`/`source`/`destination`), all sharing the call's `status`/`duration_ms`; omitted for non-batch records |
 
 Empty fields are omitted. Log events cover startup/shutdown lifecycle,
 HTTP request/response/publish/poll/register handling, and auth observation.

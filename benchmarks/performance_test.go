@@ -15,29 +15,23 @@ import (
 // allocation volume, GC cycle count and pause total, and heap/goroutine
 // deltas — the raw material for the "allocations and GC" and "price of the
 // hot path" sections of the benchmark report.
+//
+// Under the push model there is no per-destination backpressure: every
+// request is pushed to its destination and answered, so the run is strictly
+// zero-error and the latency/GC numbers are not polluted by rejections. The
+// 32-instance provisioning is kept from the mailbox(1) era for comparability
+// with the historical logs.
 func TestPerf_Sustained_AllocationsGC(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
-	// mailbox(1): 8 concurrent callers are paired with 32 destination
-	// instances (4x over-provisioning). At 1x provisioning a sustained closed
-	// loop is not perfectly collision-free: completion order diverges from
-	// handoff order, so round-robin occasionally lands a re-sent request on an
-	// instance whose mailbox has not been drained yet and the caller is
-	// rejected destination_busy (measured 0.2-8% at 1x, ~0.005% at 2x, 0 at
-	// 4x — see TestTransport_MultiInstance_Routing). 4x keeps the run
-	// strictly zero-error so the latency/GC numbers are not polluted by
-	// rejections.
 	const respInstances = 32
 	var responders []*responder
 	for i := 0; i < respInstances; i++ {
 		instanceID := fmt.Sprintf("inst-%d", i)
-		registerHealthy(t, c, "svc-bench-sus-resp", instanceID, "echo")
 		responders = append(responders, startResponder(t, c, responderOpts{
 			ServiceID:  "svc-bench-sus-resp",
 			InstanceID: instanceID,
-			Window:     25 * time.Millisecond,
-			AutoStart:  true,
 		}))
 	}
 	defer func() {
@@ -62,63 +56,11 @@ func TestPerf_Sustained_AllocationsGC(t *testing.T) {
 	m := mergeOutcomes(out)
 	logMerged(t, "sustained_c8_15s", m, elapsed)
 	logMemDelta(t, "sustained_c8_15s", cpuBefore, cpuSeconds(), memBefore, readMem(), elapsed)
-	// Busy tolerance 0.1%: measured sustained drift at 4x is 0.0001-0.023%;
-	// see assertCleanRun for the contract.
-	assertCleanRun(t, "sustained_c8_15s", m, 0.001)
+	assertCleanRun(t, "sustained_c8_15s", m)
 }
 
-// TestPerf_DestinationBusy_Backpressure measures the request path's overload
-// behavior under the direct-handoff model. A destination instance has a
-// mailbox(1) (one outstanding request) and nothing polls it here, so a flood of
-// callers is rejected immediately instead of buffered: exactly one caller wins
-// the mailbox (and blocks until its deadline because no responder ever polls),
-// the rest are rejected 503 destination_busy in microseconds. This replaces the
-// old bounded-buffer test — queue_full (507) is unreachable from the request
-// path now (requests never enqueue) and the /metrics queue depth stays at zero
-// under a request flood.
-func TestPerf_DestinationBusy_Backpressure(t *testing.T) {
-	h := startHarness(t, harnessOpts{})
-	c := newClient(t, h.url)
-
-	registerHealthy(t, c, "svc-bench-busy-resp", "inst-0", "echo")
-	// No responder polls this instance: the one winning caller's request sits in
-	// the mailbox for the whole flood, so every other caller is rejected busy.
-
-	const callers = 1200
-	cpuBefore := cpuSeconds()
-	memBefore := readMem()
-	start := time.Now()
-	out := runClosedLoop(t, c, loopOpts{
-		SourceService:      "svc-bench-busy-caller",
-		DestinationService: "svc-bench-busy-resp",
-		Method:             "echo",
-		Workers:            callers,
-		RunsPerWorker:      1,
-		CallTimeout:        500 * time.Millisecond, // the single mailbox winner blocks this long
-	})
-	floodElapsed := time.Since(start)
-
-	m := mergeOutcomes(out)
-	logMerged(t, "destination_busy_flood", m, floodElapsed)
-	busy := m.errCodes["503:destination_busy"]
-	queueFull := m.errCodes["507:queue_full"]
-	depth := scrapeQueueDepth(t, h.url)
-	t.Logf("BENCH|destination_busy_flood|busy_rejected=%d|queue_full=%d|queue_depth_after_flood=%.0f|flood_elapsed=%s|callers=%d",
-		busy, queueFull, depth, floodElapsed.Round(time.Millisecond), callers)
-	logMemDelta(t, "destination_busy", cpuBefore, cpuSeconds(), memBefore, readMem(), floodElapsed)
-
-	// Backpressure contract: the flood is rejected busy, not buffered. At most
-	// one caller holds the mailbox; the rest are rejected destination_busy, and
-	// queue_full (the old bounded-buffer code) is unreachable from this path.
-	if busy < callers-10 {
-		t.Errorf("destination_busy rejections = %d, want >= %d (mailbox(1) rejects all but the one winner)", busy, callers-10)
-	}
-	if queueFull != 0 {
-		t.Errorf("queue_full rejections = %d, want 0 (queue_full is unreachable from the request path)", queueFull)
-	}
-}
-
-// TestPerf_PollWriteTimeoutBoundary verifies the T-2 fix end to end: a poll
+// TestPerf_PollWriteTimeoutBoundary verifies the T-2 fix end to end on the
+// event-poll path (the only polling left after the push transition): a poll
 // window longer than the server WriteTimeout (default 30 s) is clamped by the
 // handler to WriteTimeout − WriteTimeout/6 (25 s), so the 408 is always
 // written to a live connection. It polls with a 35 s window using a 60 s

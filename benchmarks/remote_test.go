@@ -132,12 +132,9 @@ func TestTransport_RemoteHub_CleanCPU(t *testing.T) {
 	for i := range services {
 		services[i] = fmt.Sprintf("svc-remote-%d", i)
 		for inst := 0; inst < instancesPerSvc; inst++ {
-			registerHealthy(t, c, services[i], fmt.Sprintf("inst-%d", inst), "echo")
 			startResponder(t, c, responderOpts{
 				ServiceID:  services[i],
 				InstanceID: fmt.Sprintf("inst-%d", inst),
-				Window:     quietPollWindow,
-				AutoStart:  true,
 			})
 		}
 	}
@@ -188,13 +185,9 @@ func TestTransport_RemoteHub_CleanCPU(t *testing.T) {
 		if m.mismatch != 0 {
 			t.Errorf("%s: payload echo mismatches: %d", label, m.mismatch)
 		}
-		// 503 destination_busy is the documented mailbox(1) rejection under
-		// contention — data, not a failure (same treatment as the capacity
-		// ladder). Anything else is unexpected here.
+		// Under the push model every routed request is pushed and answered;
+		// any error code here is unexpected.
 		for code, n := range m.errCodes {
-			if code == "503:destination_busy" {
-				continue
-			}
 			t.Errorf("%s: unexpected error %s: %d", label, code, n)
 		}
 

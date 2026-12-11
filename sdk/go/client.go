@@ -267,16 +267,21 @@ func (c *Client) Heartbeat(ctx context.Context, serviceID, instanceID string, ge
 	return out, nil
 }
 
-// SendRequest sends a request envelope to a destination instance and waits
-// for its response through MeshHub. The returned envelope is the response
-// produced by the destination — its Type is "response", its ParentID matches
-// the request's MessageID, and its Destination/Source are swapped relative to
-// the request.
+// SendRequest sends a request envelope to a destination instance and returns
+// its business response. The exchange is a single synchronous call: the hub
+// routes the request to a healthy destination instance and pushes it there
+// over one HTTP call to the instance's registered address; the envelope
+// returned here is the response the destination produced — its Type is
+// "response", its ParentID matches the request's MessageID, and its
+// Source/Destination are swapped relative to the request.
 //
-// The ctx deadline governs how long the call will wait for the response;
-// when the deadline expires, the returned error is a *TransportError whose
-// cause is context.DeadlineExceeded (the server may still complete the
-// response internally, and the SDK does not retry it).
+// The ctx deadline governs the whole exchange; when the deadline expires the
+// returned error is a *TransportError whose cause is
+// context.DeadlineExceeded (the hub may still complete the push internally,
+// and the SDK does not retry). Infrastructure failures on the hub side
+// surface as *APIError with typed codes: delivery_failed (502),
+// delivery_timeout (504), capacity_exhausted (503). Business-level failures
+// belong in the response payload, not in errors.
 //
 // The envelope must have Type TypeRequest, a non-empty Destination, Method
 // and Timestamp; Source must match the authenticated principal (when one is
@@ -309,31 +314,27 @@ func (c *Client) SendRequest(ctx context.Context, env *MessageEnvelope) (*Messag
 // same order as the input; each one correlates to its request via ParentID
 // == the request's MessageID.
 //
-// Admission is all-or-nothing server-side: if any envelope is invalid, or
-// any destination has no healthy instances, the whole batch fails and
-// nothing is enqueued. The ctx deadline governs the wait for the full batch
-// (the server may still complete individual exchanges internally; the SDK
-// does not retry).
+// The exchange is externally synchronous and internally parallel: every leg
+// is a full synchronous push to its destination, and the call blocks until
+// all legs finish. Admission is all-or-nothing server-side up to the push
+// phase: if any envelope is invalid, or any destination has no healthy
+// instances, the whole batch fails before anything is pushed. The first leg
+// failure cancels the siblings and the batch returns that error; the ctx
+// deadline governs the wait for the full batch (the SDK does not retry).
 //
-// Every envelope is pre-validated locally exactly like SendRequest (plus
-// unique MessageIDs within the batch — the pending registry keys on
-// MessageID, so duplicates would corrupt correlation). An empty batch is a
-// local error. The server additionally bounds the batch size
+// Every envelope is pre-validated locally exactly like SendRequest.
+// MessageIDs are informational — duplicates are harmless. An empty batch is
+// a local error. The server additionally bounds the batch size
 // (max_batch_requests / MESHUB_BATCH_MAX_REQUESTS); exceeding it yields an
 // *APIError with code "batch_too_large".
 func (c *Client) SendRequestBatch(ctx context.Context, envs []*MessageEnvelope) ([]*MessageEnvelope, error) {
 	if len(envs) == 0 {
 		return nil, fmt.Errorf("meshhub: batch is empty")
 	}
-	seen := make(map[string]struct{}, len(envs))
 	for i, env := range envs {
 		if err := validateEnvelopeForRequest(env); err != nil {
 			return nil, fmt.Errorf("meshhub: envelope at index %d: %w", i, err)
 		}
-		if _, dup := seen[env.MessageID]; dup {
-			return nil, fmt.Errorf("meshhub: envelope at index %d: duplicate message_id in batch", i)
-		}
-		seen[env.MessageID] = struct{}{}
 	}
 
 	body := marshalEnvelopeArray(envs)
@@ -351,60 +352,6 @@ func (c *Client) SendRequestBatch(ctx context.Context, envs []*MessageEnvelope) 
 			Code:       "invalid_response",
 			Message:    truncateBody(strings.TrimSpace(string(resp.body)), 512),
 		}
-	}
-	return out, nil
-}
-
-// DeliverResponse delivers a response envelope back to a waiting request.
-// The envelope must carry Type TypeResponse, a non-empty ParentID, exactly
-// the same TraceID, Method and timestamps-ish metadata as the original
-// request — with Source/Destination swapped relative to it (i.e. Source is
-// the destination instance that produced the response, and Destination is the
-// service that sent the request).
-//
-// The server validates correlation (ParentID, TraceID, swapped identity,
-// Method) and returns 404 unknown_pending when the response does not match a
-// pending request — this is reported as an APIError, never swallowed.
-func (c *Client) DeliverResponse(ctx context.Context, env *MessageEnvelope) (*StatusResponse, error) {
-	if env == nil {
-		return nil, fmt.Errorf("meshhub: envelope is required")
-	}
-	if env.Type != TypeResponse {
-		return nil, fmt.Errorf("meshhub: type must be %q for response delivery", TypeResponse)
-	}
-	if env.ParentID == "" {
-		return nil, fmt.Errorf("meshhub: parent_id is required for response delivery")
-	}
-	if env.Source == "" {
-		return nil, fmt.Errorf("meshhub: source is required")
-	}
-	if env.Destination == "" {
-		return nil, fmt.Errorf("meshhub: destination is required")
-	}
-	if env.TraceID == "" {
-		return nil, fmt.Errorf("meshhub: trace_id is required")
-	}
-	if env.Method == "" {
-		return nil, fmt.Errorf("meshhub: method is required for response delivery")
-	}
-	if env.Timestamp == 0 {
-		return nil, fmt.Errorf("meshhub: timestamp is required")
-	}
-	if env.MessageID == "" {
-		return nil, fmt.Errorf("meshhub: message_id is required")
-	}
-
-	body := marshalEnvelope(env)
-	resp, err := c.do(ctx, http.MethodPost, "/v1/messages/response", body)
-	if err != nil {
-		return nil, err
-	}
-	if !isSuccess(resp.statusCode) {
-		return nil, apiErrorFromResponse(resp)
-	}
-	out := new(StatusResponse)
-	if err := parseBody(resp, statusResponseRegistry, out); err != nil {
-		return nil, err
 	}
 	return out, nil
 }
@@ -493,16 +440,17 @@ func (c *Client) Unsubscribe(ctx context.Context, serviceID, instanceID, topic s
 	return out, nil
 }
 
-// Poll waits for the next message addressed to the given instance and
-// returns it. It is the long-poll primitive for both request/response
-// traffic and event delivery.
+// Poll waits for the next pub/sub event addressed to the given instance and
+// returns it. Request/response traffic no longer flows through polling —
+// requests are pushed synchronously to the destination's registered address
+// (see PushHandler) — so this is the event-delivery long-poll primitive.
 //
 // The timeout is the server-side long-poll window (the same bound the server
-// uses): the server answers after `timeout` elapses even if no message has
+// uses): the server answers after `timeout` elapses even if no event has
 // arrived, returning a 408 error. Pass 0 to use the server default (30s).
 //
 // The ctx must outlive the poll window — if the ctx deadline is reached
-// first the exchange is cancelled. To observe a steady stream of messages,
+// first the exchange is cancelled. To observe a steady stream of events,
 // call Poll in a loop. Payload is freshly allocated in the returned envelope
 // and owned by the caller.
 func (c *Client) Poll(ctx context.Context, serviceID, instanceID string, timeout time.Duration) (*MessageEnvelope, error) {

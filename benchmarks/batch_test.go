@@ -11,24 +11,15 @@ import (
 	sdk "meshhub/sdk/go"
 )
 
-// quietPollWindow is the responder poll window for the latency scenarios in
-// this file. The server clamps any window to its 25 s maximum, and a parked
-// poller wakes instantly on mailbox handoff regardless of window size, so
-// this keeps every responder parked between handoffs. A short window adds no
-// delivery latency — the handoff wake is immediate either way — but it makes
-// idle responders re-poll ~100×/s per instance: thousands of empty polls per
-// second are emulated background load that would pollute exactly the
-// per-call latency deltas these scenarios isolate. Timers belong to the
-// protocol (the window bounds the server's 408), not to the measurement.
-const quietPollWindow = 30 * time.Second
-
 // This file measures what the batch form buys over the wire: the same total
 // message volume delivered through individual SendRequest calls (one HTTP
 // POST per message) vs SendRequestBatch calls (one HTTP POST per batch).
 // Everything else is held constant — worker count, payload, responder
 // topology — so the delta is the per-HTTP-call overhead the batch amortizes
-// (connection reuse, request parsing, handler goroutine, routing/admission
-// bookkeeping per call instead of per message).
+// (connection reuse, request parsing, handler goroutine, routing bookkeeping
+// per call instead of per message). Under the push model every batch leg is a
+// synchronous push executed in its own pool worker; there is no per-destination
+// backpressure, so the arms are strictly zero-error.
 //
 // Metrics semantics per arm:
 //   - rps    = completed HTTP calls per second (the amortized unit)
@@ -79,10 +70,9 @@ func runBatchLoop(t *testing.T, c *sdk.Client, o batchLoopOpts) []callOutcome {
 	// fixed timestamp. The measured loop below contains no generation of any
 	// kind — it only picks the next batch from the pool and sends it. Pool
 	// cycling is safe: each worker is strictly sequential (one batch in
-	// flight), the hub removes pending entries when requests complete or
-	// fail, and MessageID bases are reserved atomically so concurrently
-	// running loops never collide. Within a batch the BatchSize MessageIDs
-	// are distinct (the SDK and the hub both key pending by MessageID).
+	// flight), the hub holds no per-request state across a push, and
+	// MessageID bases are reserved atomically so concurrently running loops
+	// never collide.
 	const poolBatches = 8
 	runTS := time.Now().Unix()
 	pools := make([][][]*sdk.MessageEnvelope, o.Workers)
@@ -180,12 +170,11 @@ func runBatchLoop(t *testing.T, c *sdk.Client, o batchLoopOpts) []callOutcome {
 // (batchTotalMessages) through the real HTTP stack, first as individual
 // SendRequest calls and then as SendRequestBatch calls at growing batch
 // sizes. The batch-size curve is the point of the test; the destination
-// topology must simply not distort it. Under mailbox(1) the busiest arm
-// (4 workers x B=32 = 128 concurrent legs to one service) needs round-robin
-// to spread the legs over enough distinct mailboxes: 80 instances average
-// 1.6 legs each, and an instance sustains a second handoff once its parked
-// poller has taken the first (microseconds), so busy rejections stay out of
-// the measurement and the comparison isolates caller/hub per-call overhead.
+// topology must simply not distort it. Under the push model every leg — in
+// both arms — is a synchronous push to a destination instance, and there is
+// no per-destination contention: the runs are strictly zero-error and the
+// comparison isolates caller/hub per-call overhead. The 80-instance
+// provisioning is kept from the mailbox(1) era for comparability.
 func TestTransport_Batch_Amortization(t *testing.T) {
 	requireBenchEnv(t)
 
@@ -199,14 +188,9 @@ func TestTransport_Batch_Amortization(t *testing.T) {
 	c := newClient(t, h.url)
 
 	for i := 0; i < respInstances; i++ {
-		registerHealthy(t, c, "svc-bench-batch-resp", fmt.Sprintf("inst-%d", i), "echo")
-	}
-	for i := 0; i < respInstances; i++ {
 		startResponder(t, c, responderOpts{
 			ServiceID:  "svc-bench-batch-resp",
 			InstanceID: fmt.Sprintf("inst-%d", i),
-			Window:     quietPollWindow,
-			AutoStart:  true,
 		})
 	}
 
@@ -225,24 +209,7 @@ func TestTransport_Batch_Amortization(t *testing.T) {
 	mA := mergeOutcomes(outA)
 	logMerged(t, "batch_vs_individual_individual", mA, elapsedA)
 	logMemDelta(t, "batch_vs_individual_individual", cpuBefore, cpuSeconds(), memBefore, readMem(), elapsedA)
-	if mA.mismatch != 0 {
-		t.Errorf("individual arm: payload echo mismatches: %d", mA.mismatch)
-	}
-	// destination_busy is tolerated up to 1% of calls and logged exactly:
-	// round-robin drift can land two calls on one mailbox within microseconds
-	// even at 80 instances / 4 callers. Any other error is fatal.
-	for code, n := range mA.errCodes {
-		if code != "503:destination_busy" {
-			t.Errorf("individual arm: unexpected error %s: %d", code, n)
-		}
-	}
-	if busy := mA.errCodes["503:destination_busy"]; busy > 0 {
-		rate := 100 * float64(busy) / float64(max(mA.completed, 1))
-		t.Logf("BENCH|batch_vs_individual_individual|busy_rejected=%d|busy_rate=%.3f%%", busy, rate)
-		if rate > 1 {
-			t.Errorf("individual arm: destination_busy rate %.3f%% exceeds 1%% (%d rejections)", rate, busy)
-		}
-	}
+	assertCleanRun(t, "batch_vs_individual_individual", mA)
 
 	// Batch arms: one HTTP POST per batchSize messages, same total volume.
 	for _, batchSize := range []int{2, 4, 8, 16, 32} {
@@ -263,28 +230,7 @@ func TestTransport_Batch_Amortization(t *testing.T) {
 		logMerged(t, label, mB, elapsedB)
 		logMemDelta(t, label, cpuBefore, cpuSeconds(), memBefore, readMem(), elapsedB)
 		t.Logf("BENCH|%s|http_calls=%d|messages=%d", label, mB.completed, mB.ok)
-		if mB.mismatch != 0 {
-			t.Errorf("batch%d arm: order/echo mismatches: %d", batchSize, mB.mismatch)
-		}
-		// Same busy tolerance as the individual arm. One busy leg fails the
-		// whole all-or-nothing batch call, so failed batches (= busy call
-		// errors) and the messages they cost are logged exactly; at batch32
-		// a single lost batch is 3.1% of the arm's messages — disclosed in
-		// docs/07, not hidden.
-		for code, n := range mB.errCodes {
-			if code != "503:destination_busy" {
-				t.Errorf("batch%d arm: unexpected error %s: %d", batchSize, code, n)
-			}
-		}
-		if busyCalls := mB.errCodes["503:destination_busy"]; busyCalls > 0 {
-			rate := 100 * float64(busyCalls) / float64(max(mB.completed+busyCalls, 1))
-			t.Logf("BENCH|batch_vs_individual_batch%d|busy_calls=%d|busy_call_rate=%.3f%%|messages_lost=%d",
-				batchSize, busyCalls, rate, busyCalls*batchSize)
-			if rate > 5 {
-				t.Errorf("batch%d arm: destination_busy call rate %.3f%% exceeds 5%% (%d failed batches)",
-					batchSize, rate, busyCalls)
-			}
-		}
+		assertCleanRun(t, label, mB)
 	}
 
 	t.Logf("BENCH|batch_vs_individual|volume|messages_per_arm=%d|workers=%d|http_calls_individual=%d|http_calls_batch2=%d|http_calls_batch32=%d",
@@ -292,16 +238,18 @@ func TestTransport_Batch_Amortization(t *testing.T) {
 }
 
 // TestTransport_Batch_FanOutServices measures the production fan-out shape:
-// K distinct destination services, each drained by its own independent poll
-// loop, and a batch carrying exactly one envelope per service. The legs do
-// not intersect: the hub hands off to K separate destination mailboxes and
-// every SendRequest waiter blocks independently, so a batch of K completes
-// in about one round-trip (max leg), while a closed-loop individual caller
-// pays K sequential round-trips for the same volume. This is the topology
-// where batching parallelizes the destination side itself, not just
+// K distinct destination services, each served by its own push server, and a
+// batch carrying exactly one envelope per service. The legs do not intersect:
+// the hub pushes to K separate destination instances in parallel pool workers
+// and the batch call blocks until all of them finish, so a batch of K
+// completes in about one round-trip (max leg), while a closed-loop individual
+// caller pays K sequential round-trips for the same volume. This is the
+// topology where batching parallelizes the destination side itself, not just
 // amortizes the caller→hub HTTP leg (contrast with
 // TestTransport_Batch_Amortization, where every message goes to one
-// service's instances).
+// service's instances). Under the push model there is no per-destination
+// contention: the arms are strictly zero-error. The 64-instances-per-service
+// provisioning is kept from the mailbox(1) era for comparability.
 func TestTransport_Batch_FanOutServices(t *testing.T) {
 	requireBenchEnv(t)
 
@@ -309,22 +257,7 @@ func TestTransport_Batch_FanOutServices(t *testing.T) {
 		workers            = 8
 		batchTotalMessages = 1024
 		numServices        = 16
-		// 8x over-provisioning: the 8 concurrent legs a batch delivers to one
-		// service (8 workers, one envelope per service) spread across 64
-		// instances. At 1x (8 instances) the all-or-nothing batch arm is
-		// hypersensitive to round-robin drift — one destination_busy leg fails
-		// the whole 16-leg batch (measured 49 failed batches ≈ 4.8% of legs).
-		// At 4x the drift share is over-dispersed (measured 0.7-2.5% across
-		// runs — synchronized fan-out waves plus scheduler starvation make
-		// bursty cascades); 8x halves the per-instance landing rate. This is
-		// the suite's most drift-sensitive scenario: simultaneous fan-out
-		// waves plus all-or-nothing amplification of any single leg.
-		instancesPerSvc = 64
-		// Quiet long-poll (see quietPollWindow): 1024 parked pollers cost ~40
-		// idle polls/s total instead of the ~4k a 250 ms window produced; a
-		// parked poller wakes instantly on mailbox handoff regardless of the
-		// window, so delivery latency is unaffected.
-		window = quietPollWindow
+		instancesPerSvc    = 64
 	)
 
 	services := make([]string, numServices)
@@ -335,25 +268,17 @@ func TestTransport_Batch_FanOutServices(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
-	// Every service runs its own independent poll loops. Under mailbox(1) the
-	// 8 concurrent legs a batch delivers to one service (8 workers, one
-	// envelope per service) must round-robin across distinct instances; 4x
-	// over-provisioning (32 instances) keeps drift-induced destination_busy at
-	// zero so the all-or-nothing batch arm is not failed by a single leg.
 	for _, svc := range services {
 		for inst := 0; inst < instancesPerSvc; inst++ {
-			registerHealthy(t, c, svc, fmt.Sprintf("inst-%d", inst), "echo")
 			startResponder(t, c, responderOpts{
 				ServiceID:  svc,
 				InstanceID: fmt.Sprintf("inst-%d", inst),
-				Window:     window,
-				AutoStart:  true,
 			})
 		}
 	}
 
 	// Arm A: individual requests, rotated across the K services so every
-	// worker's calls spread over all poll loops.
+	// worker's calls spread over all push servers.
 	cpuBefore := cpuSeconds()
 	memBefore := readMem()
 	start := time.Now()
@@ -370,12 +295,7 @@ func TestTransport_Batch_FanOutServices(t *testing.T) {
 	mA := mergeOutcomes(outA)
 	logMerged(t, "batch_fanout_individual", mA, elapsedA)
 	logMemDelta(t, "batch_fanout_individual", cpuBefore, cpuSeconds(), memBefore, readMem(), elapsedA)
-	if mA.mismatch != 0 {
-		t.Errorf("individual arm: payload echo mismatches: %d", mA.mismatch)
-	}
-	if len(mA.errCodes) > 0 {
-		t.Errorf("individual arm: unexpected errors: %v", mA.errCodes)
-	}
+	assertCleanRun(t, "batch_fanout_individual", mA)
 
 	// Arm B: batches of K, one envelope per service — every leg independent.
 	label := fmt.Sprintf("batch_fanout_batch%d", numServices)
@@ -395,26 +315,7 @@ func TestTransport_Batch_FanOutServices(t *testing.T) {
 	logMerged(t, label, mB, elapsedB)
 	logMemDelta(t, label, cpuBefore, cpuSeconds(), memBefore, readMem(), elapsedB)
 	t.Logf("BENCH|%s|http_calls=%d|messages=%d", label, mB.completed, mB.ok)
-	if mB.mismatch != 0 {
-		t.Errorf("fanout batch arm: order/echo mismatches: %d", mB.mismatch)
-	}
-	// All-or-nothing amplification: one destination_busy leg fails its whole
-	// 16-leg batch. The residual drift share is documented, not hidden:
-	// tolerate up to 3% of legs — above the observed tail at 8x provisioning
-	// (4x measured 0.7-2.5%, over-dispersed), below the 1x-provisioning
-	// regression signal (≥4.8%). Any other error code is fatal.
-	busyLegs := mB.errCodes["503:destination_busy"]
-	for code, n := range mB.errCodes {
-		if code != "503:destination_busy" {
-			t.Errorf("fanout batch arm: unexpected error %s: %d", code, n)
-		}
-	}
-	if busyLegs > batchTotalMessages*3/100 {
-		t.Errorf("fanout batch arm: destination_busy legs = %d, want <= 3%% of %d (provisioning regression?)", busyLegs, batchTotalMessages)
-	}
-	failedBatches := (batchTotalMessages - mB.ok) / numServices
-	t.Logf("BENCH|%s|busy_legs=%d|busy_rate=%.3f%%|failed_batches=%d|ok_messages=%d",
-		label, busyLegs, 100*float64(busyLegs)/batchTotalMessages, failedBatches, mB.ok)
+	assertCleanRun(t, label, mB)
 
 	t.Logf("BENCH|batch_fanout|summary|messages_per_arm=%d|services=%d|workers=%d|speedup_msgs_per_sec=%.2f",
 		batchTotalMessages, numServices, workers,
@@ -426,20 +327,11 @@ func TestTransport_Batch_FanOutServices(t *testing.T) {
 // total volume twice — first as individual SendRequest calls strictly one at
 // a time (each blocks until its response, so N messages = N sequential round
 // trips), then as SendRequestBatch calls of 4 envelopes spread across 4
-// distinct services (one HTTP call per batch; the 4 legs fan out in
-// parallel, collapsing four sequential round trips into roughly one plus
+// distinct services (one HTTP call per batch; the 4 legs push in parallel
+// pool workers, collapsing four sequential round trips into roughly one plus
 // fan-out overhead). The ratio is exactly "N sequential requests vs N/4
 // requests with 4 parallel tasks each" — the comparison the multi-worker
 // scenarios blend with caller-side concurrency.
-//
-// Measured sensitivity: absolute batch latency on an otherwise-idle hub
-// (only these 4 poll loops running) runs ~2x higher than under steady
-// background poll load — contrast TestTransport_Batch_FanOutLatencyScaling,
-// which runs the same shape against 16 poll loops and measures ~155 µs per
-// batch of 4 vs ~300 µs here. The mechanism is not pinned down (the extra
-// pollers touch none of the target services' state); the sequential-vs-
-// parallel ratio is the measured quantity in both configurations, and the
-// ratio here is the conservative end.
 func TestTransport_Batch_SingleCallerSequential(t *testing.T) {
 	requireBenchEnv(t)
 
@@ -456,12 +348,9 @@ func TestTransport_Batch_SingleCallerSequential(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 	for _, svc := range services {
-		registerHealthy(t, c, svc, "inst-0", "echo")
 		startResponder(t, c, responderOpts{
 			ServiceID:  svc,
 			InstanceID: "inst-0",
-			Window:     quietPollWindow,
-			AutoStart:  true,
 		})
 	}
 
@@ -547,27 +436,27 @@ func logPerMessage(t *testing.T, label string, m mergedStats, batchSize int) {
 // actually absorb — its capacity — not what a chosen number of callers can
 // generate. Offered load is closed-loop concurrency: the ladder drives the
 // same topology with W = 16..256 workers until each arm's delivered rate
-// plateaus and mailbox(1) busy rejections take the excess (the sweep's
-// convention: busy is data, not failure). Every point runs all three arms —
-// individual, batch of 4, batch of 16 — time-bounded at 3 s so each arm
-// pushes at its own maximum rate. Where an arm's ok msg/s stops rising with
-// W is that arm's measured capacity under this topology; whether batching
-// raises the ceiling or only shifts where the latency is paid is answered at
-// saturation, not at a chosen worker count.
+// plateaus. Under the push model there is no per-destination busy rejection:
+// every routed request is pushed and answered, and the only load-shedding
+// signal is capacity_exhausted from the hub's in-flight slot array (unreached
+// at these offered loads). Every point runs all three arms — individual,
+// batch of 4, batch of 16 — time-bounded at 3 s so each arm pushes at its own
+// maximum rate. Where an arm's ok msg/s stops rising with W is that arm's
+// measured capacity under this topology; whether batching raises the ceiling
+// or only shifts where the latency is paid is answered at saturation, not at
+// a chosen worker count.
 //
 // Topology: 16 services × 100 instances (the registry's hard per-service
-// cap), quiet poll window, one hub shared by every point. The hub, the
-// callers and the 1,600 responders run in one process — cpu_cores_equiv per
-// arm is process-wide and is logged so each plateau can be read against the
-// CPU the configuration actually engaged. Non-busy errors and payload
-// mismatches are fatal at every point.
+// cap), one hub shared by every point. The hub, the callers and the 1,600
+// responders run in one process — cpu_cores_equiv per arm is process-wide and
+// is logged so each plateau can be read against the CPU the configuration
+// actually engaged. Payload mismatches and errors are fatal at every point.
 func TestTransport_Batch_CapacityLadder(t *testing.T) {
 	requireBenchEnv(t)
 
 	const (
 		numServices     = 16
 		instancesPerSvc = 100 // registry hard cap per service
-		window          = quietPollWindow
 		pointDuration   = 3 * time.Second
 	)
 	workerLadder := []int{16, 32, 64, 128, 256}
@@ -581,12 +470,9 @@ func TestTransport_Batch_CapacityLadder(t *testing.T) {
 	c := newClient(t, h.url)
 	for _, svc := range services {
 		for inst := 0; inst < instancesPerSvc; inst++ {
-			registerHealthy(t, c, svc, fmt.Sprintf("inst-%d", inst), "echo")
 			startResponder(t, c, responderOpts{
 				ServiceID:  svc,
 				InstanceID: fmt.Sprintf("inst-%d", inst),
-				Window:     window,
-				AutoStart:  true,
 			})
 		}
 	}
@@ -601,21 +487,11 @@ func TestTransport_Batch_CapacityLadder(t *testing.T) {
 	})
 
 	// checkArm enforces correctness at any offered load: zero payload
-	// mismatches, zero non-busy errors. Busy rejections are mailbox(1)'s
-	// overload signal and are logged as data with their exact rate.
+	// mismatches, zero errors.
 	checkArm := func(label string, m mergedStats) {
 		t.Helper()
-		if m.mismatch != 0 {
-			t.Errorf("%s: payload echo mismatches: %d", label, m.mismatch)
-		}
-		busy := m.errCodes["503:destination_busy"]
-		for code, n := range m.errCodes {
-			if code != "503:destination_busy" {
-				t.Errorf("%s: unexpected error %s: %d", label, code, n)
-			}
-		}
-		t.Logf("BENCH|%s|busy_calls=%d|busy_rate=%.2f%%|ok_messages=%d",
-			label, busy, 100*float64(busy)/float64(max(m.completed, 1)), m.ok)
+		assertCleanRun(t, label, m)
+		t.Logf("BENCH|%s|ok_messages=%d", label, m.ok)
 	}
 
 	for _, w := range workerLadder {
@@ -682,21 +558,19 @@ func TestTransport_Batch_CapacityLadder(t *testing.T) {
 		logMemDelta(t, label, cpuBefore, cpuSeconds(), memBefore, readMem(), elapsedC)
 		checkArm(label, mC)
 
-		t.Logf("BENCH|capacity|summary|w=%d|individual_msg_s=%.0f|batch4_msg_s=%.0f|batch16_msg_s=%.0f|individual_busy=%.1f%%|batch4_busy=%.1f%%|batch16_busy=%.1f%%",
+		t.Logf("BENCH|capacity|summary|w=%d|individual_msg_s=%.0f|batch4_msg_s=%.0f|batch16_msg_s=%.0f",
 			w,
-			float64(mA.ok)/elapsedA.Seconds(), float64(mB.ok)/elapsedB.Seconds(), float64(mC.ok)/elapsedC.Seconds(),
-			100*float64(mA.errCodes["503:destination_busy"])/float64(max(mA.completed, 1)),
-			100*float64(mB.errCodes["503:destination_busy"])/float64(max(mB.completed, 1)),
-			100*float64(mC.errCodes["503:destination_busy"])/float64(max(mC.completed, 1)))
+			float64(mA.ok)/elapsedA.Seconds(), float64(mB.ok)/elapsedB.Seconds(), float64(mC.ok)/elapsedC.Seconds())
 	}
 }
 
 // TestTransport_Batch_FanOutLatencyScaling answers "do the legs to distinct
 // services intersect?": a single closed-loop worker (batches never overlap,
-// so no destination ever queues) sends batches of B envelopes, one per each
-// of B distinct services, for B = 1..16, and reports per-call latency.
-// Parallel legs keep latency near the single-leg round trip (sublinear,
-// ~max of B); a serialization stopper would make it grow ~linearly (~B×).
+// so no destination ever sees concurrent legs from this caller) sends batches
+// of B envelopes, one per each of B distinct services, for B = 1..16, and
+// reports per-call latency. Parallel legs keep latency near the single-leg
+// round trip (sublinear, ~max of B); a serialization stopper would make it
+// grow ~linearly (~B×).
 func TestTransport_Batch_FanOutLatencyScaling(t *testing.T) {
 	requireBenchEnv(t)
 
@@ -709,12 +583,9 @@ func TestTransport_Batch_FanOutLatencyScaling(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 	for _, svc := range services {
-		registerHealthy(t, c, svc, "inst-0", "echo")
 		startResponder(t, c, responderOpts{
 			ServiceID:  svc,
 			InstanceID: "inst-0",
-			Window:     quietPollWindow,
-			AutoStart:  true,
 		})
 	}
 

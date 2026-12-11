@@ -176,12 +176,6 @@ func (c *capturingCore) GetGeneration(serviceID, instanceID string) uint64 {
 func (c *capturingCore) EnsureQueueAndGetGeneration(serviceID, instanceID string) (uint64, error) {
 	return c.Base.EnsureQueueAndGetGeneration(serviceID, instanceID)
 }
-func (c *capturingCore) DeliverResponse(msg *messaging.MessageEnvelope) bool {
-	return c.Base.DeliverResponse(msg)
-}
-func (c *capturingCore) DeliverResponseWithAuth(msg *messaging.MessageEnvelope, serviceID, instanceID string) bool {
-	return c.Base.DeliverResponseWithAuth(msg, serviceID, instanceID)
-}
 
 // Pub/Sub operations (delegate to base)
 func (c *capturingCore) Subscribe(serviceID, instanceID, topic string) error {

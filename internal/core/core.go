@@ -78,14 +78,6 @@ type Core interface {
 	// returns its generation. Creates the queue if it doesn't exist.
 	EnsureQueueAndGetGeneration(serviceID, instanceID string) (uint64, error)
 
-	// DeliverResponse delivers a response back to the waiting request.
-	DeliverResponse(msg *messaging.MessageEnvelope) bool
-
-	// DeliverResponseWithAuth delivers a response with principal validation.
-	// Validates that the authenticated principal matches the expected responder
-	// stored in the pending request before delivering.
-	DeliverResponseWithAuth(msg *messaging.MessageEnvelope, serviceID, instanceID string) bool
-
 	// Subscribe registers an instance subscription to a topic.
 	Subscribe(serviceID, instanceID, topic string) error
 

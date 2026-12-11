@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"meshhub/internal/registry"
-	"meshhub/internal/router"
 )
 
 // TestStage631_A_RegistrationReturnsGeneration verifies that registration
@@ -119,23 +118,6 @@ func TestStage631_C_UnregisterRequiresGeneration(t *testing.T) {
 	}
 }
 
-// TestStage631_D_PendingRequestRecordsIdentity verifies that PendingRequest
-// records the destination RegistrationIdentity including generation.
-func TestStage631_D_PendingRequestRecordsIdentity(t *testing.T) {
-	env := &MessageEnvelope{MessageID: "msg-identity"}
-	pending := NewPendingRequest(env, "svc", "inst-1", 42)
-
-	if pending.ServiceID != "svc" {
-		t.Errorf("Expected ServiceID=svc, got %s", pending.ServiceID)
-	}
-	if pending.InstanceID != "inst-1" {
-		t.Errorf("Expected InstanceID=inst-1, got %s", pending.InstanceID)
-	}
-	if pending.Generation != 42 {
-		t.Errorf("Expected Generation=42, got %d", pending.Generation)
-	}
-}
-
 // TestStage631_E_PollDirectDetectsReplacementRace uses a channel barrier to
 // deterministically trigger the replacement race and verify PollDirect detects it.
 func TestStage631_E_PollDirectDetectsReplacementRace(t *testing.T) {
@@ -172,73 +154,6 @@ func TestStage631_E_PollDirectDetectsReplacementRace(t *testing.T) {
 
 	// The poll should eventually detect the replacement and fail with stale_generation
 	// (or timeout, which is also acceptable since we're testing the race detection path)
-}
-
-// TestStage631_F_SendRequestPropagatesIdentity verifies that SendRequest
-// propagates the full RegistrationIdentity through all stages.
-func TestStage631_F_SendRequestPropagatesIdentity(t *testing.T) {
-	msg, reg := newTestMessaging()
-
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "publisher", InstanceID: "pub-1", Address: "localhost:8081", Methods: []string{},
-	})
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "subscriber", InstanceID: "sub-1", Address: "localhost:8082", Methods: []string{"test"},
-	})
-
-	reg.UpdateHeartbeat("publisher", "pub-1", time.Now())
-	reg.UpdateHeartbeat("subscriber", "sub-1", time.Now())
-
-	// Route to get the generation that will be used
-	routeReq := &router.RouteRequest{Destination: "subscriber", Method: "test", Type: "request"}
-	route, err := msg.router.RouteMessage(routeReq)
-	if err != nil {
-		t.Fatalf("Failed to route: %v", err)
-	}
-
-	// Send request in background (will block waiting for response)
-	req := &MessageEnvelope{
-		MessageID: "msg-identity-prop", TraceID: "trace-identity",
-		Source: "publisher", Destination: "subscriber", Type: "request", Method: "test",
-		Timestamp: time.Now().Unix(), Payload: []byte(`{}`),
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := msg.SendRequest(ctx, req)
-		if err != nil && err != ErrTimeout && err != ErrCancelled {
-			done <- err
-		}
-	}()
-
-	// Wait for request to be enqueued
-	time.Sleep(50 * time.Millisecond)
-
-	// Verify the pending request recorded the correct identity
-	pending, ok := msg.pending.Get("msg-identity-prop")
-	if !ok {
-		t.Fatal("Pending request not found in registry")
-	}
-	if pending.ServiceID != route.ServiceID || pending.InstanceID != route.InstanceID {
-		t.Errorf("Pending request identity mismatch: got %s:%s, expected %s:%s",
-			pending.ServiceID, pending.InstanceID, route.ServiceID, route.InstanceID)
-	}
-	if pending.Generation != route.Generation {
-		t.Errorf("Pending request generation mismatch: got %d, expected %d",
-			pending.Generation, route.Generation)
-	}
-
-	// Cancel the waiting SendRequest
-	cancel()
-	select {
-	case err := <-done:
-		t.Errorf("SendRequest failed unexpectedly: %v", err)
-	case <-time.After(100 * time.Millisecond):
-		// OK - request was cancelled via context
-	}
 }
 
 // TestStage631_G_QueueManagerRejectsRemovedGeneration verifies that QueueManager
@@ -285,10 +200,6 @@ func TestStage631_H_CleanupTargetsExactIdentity(t *testing.T) {
 		t.Fatalf("Failed to ensure queue: %v", err)
 	}
 
-	// Enqueue a pending request targeting generation 1
-	pending := NewPendingRequest(&MessageEnvelope{MessageID: "msg-pending"}, "svc", "inst-1", gen1)
-	msg.pending.Register("msg-pending", pending)
-
 	// Register a second instance to ensure cleanup is targeted
 	reg.Register(registry.ServiceInfo{
 		ServiceID: "svc", InstanceID: "inst-2", Address: "localhost:8082", Methods: []string{},
@@ -310,12 +221,6 @@ func TestStage631_H_CleanupTargetsExactIdentity(t *testing.T) {
 	// Verify inst-2's queue still exists
 	if !msg.queues.QueueExistsForGeneration("svc", "inst-2", gen2) {
 		t.Error("Expected inst-2's queue to still exist")
-	}
-
-	// Verify pending request for inst-1 was cancelled
-	_, ok := msg.pending.Get("msg-pending")
-	if ok {
-		t.Error("Expected pending request to be cancelled after deregister")
 	}
 }
 

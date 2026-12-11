@@ -1,30 +1,385 @@
 # Performance
 
+> **RE-BASELINED 2026-12-11 — synchronous-push architecture.** The request
+> path is now a synchronous push (no mailbox, no parked pollers, no
+> `POST /v1/messages/response`; per-destination busy-guard replaced by a
+> global in-flight capacity array). The canonical numbers below were measured
+> under the new model: full benchmark suite ×3, 21/21 PASS per run, medians
+> throughout. The mailbox(1) and queue-era sections at the bottom are kept as
+> **historical comparison baselines** on the same machine — their request-path
+> mechanisms no longer exist, so treat them as architecture history, not
+> current performance.
+
 All measurements were taken on the same machine under the same conditions
 unless stated otherwise:
 
 | Parameter | Value |
 |-----------|-------|
 | CPU | AMD Ryzen 9 7950X3D, 16 cores / 32 threads |
-| RAM | 30.9 GiB (~21.5 GiB available at run time) |
-| Go | 1.27.4 (GOMAXPROCS default = 32) |
+| RAM | 30.9 GiB (~2.3–2.8 GiB available at run time — see the machine-state caveat) |
+| Go | 1.27.5 (GOMAXPROCS default = 32) |
 | OS | Manjaro Linux, kernel 6.12, linux/amd64 |
 | Network | loopback TCP only, no TLS — numbers are an upper bound for real-network deployments |
 | Payload | fixed 256-byte JSON payload |
 | Harness | real stack in-process: `core.NewCore()` + real HTTP transport + real SDK client; nothing mocked; SilentJSON serialization end to end |
 
 Scenarios are reproducible with `MESHBENCH=1 go test ./benchmarks` (full
-suite: 22/22 PASS, ~418 s at `-count=1`; see `benchmarks/README.md`).
+suite: 21/21 PASS, ~318–337 s at `-count=1`; see `benchmarks/README.md`).
 
-Server defaults used throughout: WriteTimeout 30 s, poll window 30 s, event
-queue capacity 1000/instance (pub/sub only — the request path has no queue:
-mailbox(1) direct handoff, see below), memory budget 512 MB, pending bound
-10 000, registry caps 1000 services / 100 instances per service / 10 000
-total, heartbeat timeout 30 s, auth `PhaseObserve`.
+Server defaults **at push-era measurement time**: WriteTimeout 30 s, event
+poll window 30 s, event queue capacity 1000/instance (pub/sub only — the
+request path has no queue: one synchronous push per request), in-flight
+request capacity 65 536 (CAS slot array), push delivery backstop 30 s,
+pub/sub memory budget 512 MB, registry caps 1000 services / 100 instances
+per service / 10 000 total, heartbeat timeout 30 s, auth `PhaseObserve`.
 
 ---
 
-## Measurements under the mailbox(1) direct-handoff architecture (2026-12-10)
+## Measurements under the synchronous-push architecture (2026-12-11)
+
+The request path is one synchronous push: the caller's blocking
+`POST /v1/messages/request`, the hub's route + capacity-claim + HTTP push to
+the destination's registered address, the destination's handler running
+inside that push, and the business response riding back in the caller's
+response. No mailbox, no parked pollers, no second response leg, no
+per-destination busy-guard — the only load-shedding signal is
+`capacity_exhausted` from the 65 536-slot in-flight array, unreached at
+every offered load below (zero rejections in all runs).
+
+**Method.** Full suite (`MESHBENCH=1 go test ./benchmarks -count=1`, 21/21
+PASS) run **three times**; every figure below is the **median of the three
+runs** unless a range is shown. Run durations: 336.7 s / 317.5 s / 327.8 s.
+Run 2 was a contended window (~15–25% lower across the board); the median
+absorbs it. The resident inference server that hosts this agent session was
+**idle** during all runs (it cannot be stopped mid-session), unlike the
+mailbox-era canonical runs where it was off — see Caveats.
+
+### Push vs mailbox(1) — the canonical comparison
+
+Same machine, same harness generation, medians of 3 each:
+
+| Scenario | mailbox(1) (2026-12-11) | push (2026-12-11) | Δ |
+|----------|------------------------|-------------------|---|
+| **Sustained** (C8 callers → 32 instances, 15 s) | 39.2k RPS @ 15.6 cores, p50 158 µs | **67.8k RPS @ 12.3 cores, p50 109 µs** | **+73% RPS, −21% cores, −31% p50** |
+| **30 s stability** | 1.18M requests, 0 mismatches, ≤9 busy | **2.02M requests, 0 errors, 0 mismatches, 0 rejections** | **1.7× volume, rejection-free** |
+| **Sweep peak** (W callers ↔ W instances) | 65.0k @ c64 (busy 0.3–9.4% of attempts) | **172.0k @ c32, zero errors** | **2.6×** |
+| **Saturation** (32 services × 2 callers) | 54.1k @ 22.8 cores, 43% busy-rejected, fairness 1.03 | **175.9k @ 27.1 cores, 0% rejected, fairness 1.02** | **3.3×** |
+| **Burst** (96 simultaneous) | p50 3.11 ms, p99 3.79 ms, 0 errors | **p50 1.04 ms, p99 1.65 ms, 0 errors** | **3.0× / 2.3×** |
+| **Ladder peak** (individual, 1600 instances) | 63.2k msg/s (W16) | 50.1k msg/s (W256) | −21% — connection-pool bound, see below |
+| **Ladder best batch arm** | 83.8k (batch-16 @ W256) | 49.7k (batch-16 @ W256) | batch advantage gone under push — see below |
+| **Single-caller batch-4 speedup** | 2.40× | 2.13× | ≈ unchanged |
+| **Stub ceiling** (bare HTTP echo) | ~120–143k msg/s | ~150.8k msg/s | generator unchanged |
+
+**Structural reading.** The mailbox(1) ceiling was per-destination: one
+outstanding request per instance, everything beyond rejected `destination_busy`
+at once (43% of attempts at saturation). Push has no per-destination
+serialization — any number of concurrent pushes to one instance is fine — so
+every scenario except the 1600-address ladder improved 1.7–3.3×. The sender
+now pays the destination's handler latency inline in one call, and the
+per-message cost profile changed accordingly (below).
+
+### Sustained load and stability (C8 callers → 32 instances)
+
+| Metric | Median ×3 | Range |
+|--------|-----------|-------|
+| ok RPS (15 s window) | **67.8k** | 64.8–68.5k |
+| Process CPU | 12.3 cores | 12.2–12.4 |
+| p50 / p95 / p99 | **109 µs** / 154 µs / 408 µs | p50 108–115 µs |
+| 30 s stability total | **2.02M ok** | 1.95–2.03M |
+| Errors / mismatches / responder-delivered | **0 / 0 / exact match** | all three runs |
+| Bucket drift (5 × 6 s) | < 2% (66.8k → 67.9k → flat) | — |
+| Allocations | 1.22 GB/s, heap flat (±17 MB) | — |
+
+`responder_delivered == ok` exactly in all three runs: every acknowledged
+request was processed by a responder — no silent loss, no orphans (the
+orphan concept is gone: a push either answered inside the call or failed
+typed).
+
+### Concurrency sweep (W callers ↔ W dedicated instances, 5 s)
+
+| W | ok RPS | p50 | errors |
+|---|--------|-----|--------|
+| 1 | 15.0k | 64 µs | 0 |
+| 2 | 28.4k | 68 µs | 0 |
+| 4 | 50.1k | 75 µs | 0 |
+| 8 | 67.7k | 112 µs | 0 |
+| 16 | 101.9k | 140 µs | 0 |
+| **32** | **172.0k** | **143 µs** (p99 1.08 ms) | 0 |
+| 64 | 169.0k | 223 µs (p99 2.66 ms) | 0 |
+
+Near-linear to W=16, CPU-wall plateau at W=32 (~27 cores). Zero errors at
+every point — there is no rejection path left to trip. The mailbox-era sweep
+peaked at 65.0k **with** 0.3–9.4% busy-rejected attempts.
+
+### Core saturation (N services × 1 instance × 2 callers, 6 s)
+
+| N services | agg RPS | CPU cores | fairness | err rate |
+|-----------|---------|-----------|----------|----------|
+| 1 | 28.3k | 2.6 | 1.00 | 0 |
+| 2 | 50.8k | 5.8 | 1.00 | 0 |
+| 4 | 67.6k | 12.5 | 1.00 | 0 |
+| 8 | 101.6k | 23.8 | 1.00 | 0 |
+| 16 | 171.8k | 27.3 | 1.00 | 0 |
+| **32** | **175.9k** | **27.1** | **1.02** | **0** |
+
+The mailbox-era N=32 point measured 54.1k with 43% of attempts busy-rejected;
+push delivers **3.3×** the rate with zero rejections at the same fairness.
+The plateau is the machine's ~27-core wall, not a hub mechanism.
+
+### Multi-instance routing (16 callers, 5 s)
+
+| Instances | ok RPS | CPU cores | distribution max/min |
+|-----------|--------|-----------|----------------------|
+| 16 | 102.4k | 23.9 | **1.00** |
+| 32 | 100.9k | 23.3 | **1.00** |
+| 64 | 101.5k | 23.3 | **1.00** |
+
+Round-robin across instances is exact under push (the old
+max/mean skew mechanisms are gone with the mailbox routing).
+
+### Capacity ladder (16 services × 100 instances, 3 s per arm)
+
+Offered load = closed-loop W workers; each call's destination **rotates over
+all 16 services** (so at high W the hub pushes to all 1 600 registered
+addresses). Medians of 3, ok msg/s:
+
+| W | individual | batch-4 | batch-16 |
+|---|-----------|---------|----------|
+| 16 | 44.1k (262 µs/msg p50) | 47.4k | 44.9k |
+| 32 | 44.8k | 46.3k | 44.7k |
+| 64 | 44.0k | 45.6k | 45.2k |
+| 128 | 49.3k | 46.7k | 46.7k |
+| **256** | **50.1k** (4.3 ms/msg p50) | 47.1k | 49.7k |
+
+Zero errors and zero rejections at every arm and every W (run 2 dipped ~20%
+on all arms — contended window; the median sits between the two clean runs,
+which agree within ±3%). Process CPU at W256 individual: ~16.7 cores.
+
+**Two findings, both structural:**
+
+1. **All arms converge to ~44–50k — the batch advantage over individual is
+   gone.** Under mailbox(1), batch-16 beat individual by +29–43% because
+   batching amortized per-destination arbitration (busy checks, mailbox
+   handoffs). Under push there is nothing left to arbitrate: each leg is an
+   independent validate → route → claim → push, and the only thing a batch
+   amortizes is the caller→hub HTTP hop — a small fraction of the per-leg
+   cost. Batching still pays where round trips are serialized per caller
+   (single-caller 2.13×, fan-out-to-16-services 4.44× — below), but it no
+   longer raises the hub's delivery ceiling.
+2. **The ladder is bound by hub→destination connection churn, not by the
+   hub's delivery machinery.** The ladder rotates over 1 600 distinct push
+   addresses, while the shared push client caps its **global** idle pool at
+   `MaxIdleConns = 1024` (`newPushClient`, `internal/messaging/impl.go`).
+   With more hosts than pool slots, idle connections evict and re-dial; TCP
+   setup + accept then dominates the per-message cost. Evidence: at equal W
+   the ladder's p50 is ~2× the sweep's (262 µs vs 140 µs at W16/c16) even
+   though the ladder engages fewer cores; the same hub reaches 172–176k in
+   the sweep/saturation (32 dedicated hosts, no churn); the mailbox-era
+   ladder (63.2k) paid no such cost because the hub made **no** outbound
+   connections then (responders polled it). This is a circumstantially
+   strong diagnosis, not an A/B-verified one. **Actionable knob:** raise or
+   remove the global idle-pool cap (`WithPushHTTPClient` allows a deployment
+   to inject a tuned transport) for many-destination deployments.
+
+### Batch under push (latency-bound scenarios)
+
+Batching's remaining wins are all about amortizing **round trips per
+caller**, not hub capacity:
+
+- **Single caller, sequential** (256 messages): individual 70.5 µs/msg →
+  batch-4 38.4 µs/msg = **2.13×** (mailbox era: 2.40×).
+- **Fan-out latency scaling** (B = 1..16 legs to B distinct services, one
+  call): µs/msg 69.0 (b1) → 42.5 (b2) → 31.8 (b4) → 27.2 (b8) → **21.9
+  (b16)** — sublinear, legs run in parallel through the pool; a b16 call
+  completes in p50 352 µs, not 16 × 70 µs.
+- **Fan-out to 16 services** (1 024 messages, 8 workers): individual 12.0k
+  → batch-16 **63.9k msg/s = 4.44×** median (run spread 3.6–7.9× — short
+  windows are machine-state sensitive).
+- Amortization at tiny volumes (1 024-message arms) is within run-to-run
+  noise and is not cited.
+
+### Burst and poll-window boundary
+
+- **Burst (96 simultaneous requests, 96 instances):** 96/96 ok, 0 errors,
+  p50 **1.04 ms** (0.88–2.67 across runs), p99 **1.65 ms** (1.63–3.25).
+  Mailbox era: p50 3.11 ms, p99 3.79 ms. The 5 ms window remains the most
+  machine-state-sensitive scenario (run 1 was 2.5× slower than runs 2–3).
+- **Poll-window boundary (T-2 guard):** a 35 s event-poll window against
+  the 30 s WriteTimeout is clamped to 25 s, the client gets a clean
+  `408 timeout`, and the server-side timeout counter delta is exactly 1 —
+  identical in all three runs. Event polling is untouched by the push
+  migration.
+- The old **long-poll delivery-latency** scenario is retired: the request
+  path no longer polls, so there is no receipt lag to measure. Receipt is
+  the push itself.
+
+### MeshHub price: stub baseline and remote-hub attribution
+
+- **Stub no-op baseline** (same generator + SDK client + loopback HTTP +
+  minimal echo, no hub): 35.7k (W16) → 50.8k (W32) → 82.9k (W64) → 138.2k
+  (W128) → **150.8k msg/s (W256)**. The generator ceiling is unchanged from
+  the mailbox era (~120–143k) — within its run variance.
+- **Price at W256** (run-1 CPU accounting): the real stack (hub + routing +
+  capacity + push + responder handler + echo) costs **~329 µs·core/msg vs
+  ~157 µs·core/msg for the bare stub — ≈2.1× the per-message CPU**, at
+  ~27.5 KB/msg allocated vs ~10.9 KB/msg bare. (The mailbox-era disclosure
+  measured 2.9–3.1× against a 63.2k individual peak; the ratio moved because
+  the ladder's denominator is now connection-churn-bound, not machinery-
+  bound.)
+- **Remote-hub clean CPU** (hub as a separate process, per-process
+  accounting): W16 — 69.1k rps, hub **8.1 cores, 118 µs·core/msg**; W32 —
+  86.2k rps, hub **11.2 cores, 130 µs·core/msg**. The hub's own share is
+  stable across worker counts; the test process (generators + responders)
+  carries the rest.
+
+### Publish fan-out (100 events, real delivery verified)
+
+| Subscribers | publish RPS | avg publish latency | failed | drained |
+|------------|-------------|--------------------|--------|---------|
+| 1 | 22.6k | 44 µs | 0 | yes |
+| 10 | 11.2k | 90 µs | 0 | yes |
+| 50 | 3.3k | 303 µs | 0 | yes |
+
+Tight across all three runs (s50: 3 279–3 336) — unlike the mailbox-era
+publish numbers, which carried a 6–7× cross-session spread disclosure under
+the resident inference server. Pub/sub was never on the request path, so
+this stability is expected; it is recorded because the old caveat no longer
+applies.
+
+### Resilience signals
+
+- **Instance disconnect/recovery:** steady 15.0k rps (p50 63 µs) → instance
+  deregistered: **ok = 0 with instant typed failures** (~102k rejections/s,
+  nothing hangs) → re-registered: 14.9k rps recovered,
+  `first_success_after_re_register = true`, recovery time 0 s. In-flight
+  pushes to the dying instance fail at the transport layer (502/504) on
+  their own; no hub-side cleanup is needed to unblock senders.
+- **Uneven load:** interference ratio **1.01** (victim p95 108.7 µs
+  dedicated vs 110.0 µs under a skewed neighbor) — fair sharing holds.
+- **Subscriber churn:** 30 rounds, 0 inconsistencies, 90/90 events
+  delivered, queue drained.
+- **Error contract:** unknown service/method → `404 not_found`; no healthy
+  instances → `503 no_healthy_instances`; registered-but-never-heartbeated
+  instance is not routed to. Exact in all three runs.
+- **Full-cycle single pair:** 15.1k rps, p50 63 µs — the one-caller/one-
+  responder closed loop, now two HTTP requests per exchange (caller POST
+  + hub push) instead of three-plus-a-poll.
+
+### Observability cost A/B (5 s, 8 callers → 32 instances)
+
+| Config | ok RPS (median ×3) |
+|--------|--------------------|
+| io.Discard, no sink | 67.5k |
+| /dev/null, no sink | 66.2k |
+| /dev/null + processor sink (production wiring) | 65.3k |
+
+~3% spread — within run-to-run variance (run 2's configs 1–2 dipped to
+47k/41k under contention). As disclosed before: the RPS A/B is **not** the
+reliable signal; the processor drop counter and the profiled marshal
+allocation share are. Production logging wiring costs single-digit percent
+of throughput at this rate.
+
+### The four remaining checks (2026-12-11)
+
+Four scenarios answering the open questions after the push re-baseline:
+MeshHub's own latency vs plain HTTP, TLS cost, real multi-hub scaling, and
+capacity-array behavior at saturation. Each ran green as a canonical single
+run on the shared test machine (not ×3 medians); the TLS scenario's W=1
+figures are stable across four runs.
+
+**1. Direct HTTP vs HTTP through MeshHub** (`direct_vs_hub_test.go`) — same
+echo handler (SDK `PushHandler`), same payload, same pre-built envelopes,
+same transport pools and per-call work (serialize → POST → parse → verify)
+in both arms; only the path differs: one HTTP pair direct vs two pairs
+through the hub (caller→hub, hub→destination).
+
+| Point | Arm | p50 | ok RPS | µs·core/msg | alloc B/msg |
+|-------|-----|-----|--------|-------------|-------------|
+| W=1 | direct | 31.1 µs | 28.7k | 53.5 | 11.0k |
+| W=1 | hub | 68.3 µs | 12.9k | 103.2 | 23.5k |
+| W=32 | direct | 77.8 µs | 149.0k | 125.7 | 11.0k |
+| W=32 | hub | 155.0 µs | 110.8k | 195.6 | 22.8k |
+
+MeshHub's own price: **+37.2 µs p50 at W=1 (×2.2)** and **+69.9 µs·core/msg
+at W=32** for the second HTTP pair plus validation, routing, the CAS slot,
+middleware and metrics. Consistent with the stub-baseline attribution above
+(~2.1×).
+
+**2. TLS overhead** (`tls_test.go`) — self-signed ECDSA P-256 certificates,
+every client trusting them unconditionally (crypto cost, not certificate
+plumbing); both legs encrypted: caller→hub and hub→destination (push client
+injected via `core.WithPushHTTPClient`, the new production knob).
+
+| Point | p50 plain → TLS | CPU/msg plain → TLS | ok RPS Δ |
+|-------|-----------------|---------------------|----------|
+| W=1 (4 runs) | +10…+17% (67.5→74.3 µs best run) | +4.5…+10% | −8.5…−13% |
+| W=32 | −0.4% (within variance) | −7.6% (variance band) | +19% (variance band) |
+
+At the clean single-threaded point TLS costs ~10–17% p50 latency and ~5–10%
+CPU; at W=32 the measurement sits inside this machine's run-to-run variance
+(±20% band on short windows). Production terminates TLS at a proxy
+(docs/09); these numbers bound encrypting the internal legs.
+
+**3. Horizontal scaling — K separate hub processes** (`multihub_test.go`) —
+the production binary run K times, 16 services × 8 instances sharded across
+the K hubs, 32 closed-loop workers per hub, 3 s arms.
+
+| K | aggregate ok RPS | scaling | p50 | hub cores (total) | hub µs·core/msg |
+|---|------------------|---------|-----|-------------------|-----------------|
+| 1 | 66.5k | 1.00× | 319 µs | 9.4 | 141 |
+| 2 | 94.3k | 1.42× | 381 µs | 10.7 | 113 |
+| 4 | 110.6k | 1.66× | 465 µs | 11.7 (~3/hub) | 105 |
+
+The hubs are **not** the constraint: per-message hub cost falls with K and
+no hub exceeds ~3 cores at K=4. The aggregate saturates on the rig — every
+caller, responder and the generator live in one test process, and requests
+rotate over 128 instance addresses (push-client re-dial churn on host
+switches, the ladder's pathology at smaller scale), on a machine carrying
+external load at run time. With callers distributed next to the shards in
+production, each hub process scales independently.
+
+**Federation gap (measured, not assumed):** a service registered on hub B is
+invisible to hub A — a caller on A gets a clean, instant `404 not_found`
+(114–147 µs; never a hang, never a queue), while the same request through
+hub B succeeds byte-for-byte. MeshHubs do not federate; callers must be
+shard-aware about which hub holds which service.
+
+**4. Capacity-array saturation** (`capacity_saturation_test.go`) — fill all
+slots against a black-hole destination, then exercise both release paths:
+
+- **Scale:** 16 384 slots (`MESHBENCH_CAPSAT_N`), not the 65 536 production
+  default. A full-scale concurrent hold does not fit this machine: measured
+  ≈1.6–1.8 GiB peak RSS for 16 384 held requests (≈100 KB per hold →
+  ≈6 GiB at 65 536, against ≈3.3 GiB available), and the ephemeral port
+  range (1024–65535 = 64 512 ports per 4-tuple) cannot carry 65 536
+  concurrent connections on one caller→hub or hub→destination tuple even
+  with unlimited memory. The semantics are size-independent; the production
+  default is asserted in-scenario (`DefaultInflightCapacity == 65 536`) and
+  covered by messaging-layer unit tests.
+- **Instant rejection:** with all 16 384 slots held (deterministic settle —
+  the black hole's accepted-connection count), 256/256 overflow requests
+  were rejected immediately with `503 capacity_exhausted`: end-to-end
+  rejection p50 0.95–2.6 ms, max 3.5 ms under a 16k-held-connection storm.
+  Rejection never waits for a free slot.
+- **Release by cancel:** cancelling the fill released **exactly 16 384**
+  slots (`client:cancelled`, zero other outcomes); the echo probe afterwards
+  passed 128/128 — no leaked slot.
+- **Release by timeout:** a fresh fill left alone expired **exactly 16 384**
+  pushes at the 20 s backstop with `504 delivery_timeout` and no other
+  codes; the probe passed 128/128 again.
+
+Both release paths are exact — no drift, no leaks — across two runs
+(idle and loaded machine).
+
+---
+
+## Historical: mailbox(1) direct-handoff architecture (2026-12-10/11)
+
+> These numbers predate the synchronous-push migration (2026-12-11). The
+> request-path mechanisms they measure — mailbox(1) direct handoff, parked
+> pollers, `POST /v1/messages/response`, per-destination `destination_busy`
+> — no longer exist. Kept as the comparison baseline for the section above
+> and as architecture history.
 
 The request queue is gone: each destination instance's poll slot is a mailbox
 holding exactly one outstanding request, handed off directly into the parked
@@ -776,27 +1131,38 @@ Five measured fixes are part of the current code base:
 A `GOGC` increase (200–400) is an available operational knob worth a further
 +40–55% at saturation; it was measured but not adopted as a code default.
 
+**Supersession after the audit (2026-12-11).** The synchronous-push
+migration removed only the request-path mechanism T-1 optimized (the
+mailbox-handoff wake); the event-queue wakeup remains for pub/sub. Everything
+else is still current and was exercised by the push-era numbers above: R-1's
+COW routing snapshot (172–176k msg/s in sweep/saturation), M-1's pooled
+serialization buffers, P-1's batch worker pool (batch path unchanged), and
+T-2's poll-window clamp (re-verified in all three runs).
+
 ---
 
 ## Conclusions
 
-1. **One round-trip is two message operations plus one poll.** The caller's
-   blocking `POST /v1/messages/request` (response returns in the same POST
-   body) and the responder's `GET /v1/messages/poll` +
-   `POST /v1/messages/response`. At saturation that is ~150k–180k HTTP
-   requests/s handled by the single MeshHub process — while also performing
-   registry routing, queue management, correlation validation, and metrics on
-   every message.
+1. **One complete exchange is two HTTP requests.** The caller's blocking
+   `POST /v1/messages/request` (caller → hub) and the hub's synchronous push
+   to the destination's registered address (hub → destination). The
+   destination's business response is returned as that push call's response,
+   and then as the body of the caller's original request. No poll, no second
+   response leg. At saturation that is ~350k HTTP requests/s (175.9k inbound
+   + 175.9k pushes) handled by the single MeshHub process — while also
+   performing registry routing, capacity accounting, and metrics on every
+   message.
 2. **More transparent communication.** MeshHub natively covers all layers —
-   registry, routing, delivery, correlation, observability — in one plain-HTTP
+   registry, routing, delivery, and observability — in one plain-HTTP
    component, instead of stitching together registry + broker + glue code.
 3. **HTTP security is currently preferred over speed.** HTTP integrates with
    existing security infrastructure (TLS termination, proxies, network policy)
    and its security model is well understood.
-4. **A native protocol is a possible future step** for closed contours where
-   connection security is organized at another level (network isolation). It
-   would increase interaction speed by orders of magnitude but moves security
-   responsibilities to the network layer.
+4. **A native protocol is a possible future direction** for closed contours
+   where connection security is organized at another level (network
+   isolation). It might raise interaction speed — a hypothesis, not a
+   measured result — but it would move security responsibilities to the
+   network layer.
 
 ---
 
@@ -804,15 +1170,25 @@ A `GOGC` increase (200–400) is an available operational knob worth a further
 
 - Loopback TCP only, no TLS: MeshHub numbers are an upper bound for
   real-network deployments.
-- MeshHub saturation (256 callers) plateaus — the machine's 32 cores and GC
-  were the limit there.
-- Machine-state variance between sessions is real (±10–15% on absolute RPS);
-  within-session A/B comparisons (pre/post fix, GOGC levels) are the reliable
-  signal. Publish fan-out with many parked pollers is the exception and the
-  worst case: the same code measured a 6–7× spread across sessions under a
-  resident background inference server (see the mailbox(1) section) — those
-  numbers carry no regression claim until re-measured under controlled load.
-  Short-window scenarios (≤45 ms arms: amortization, fan-out, single-caller,
-  burst) additionally vary up to ~2× between cold and warm process states —
-  the 3 s ladder windows are immune (9 reps across 3 runs agree within ±3%);
-  see the amortization variance disclosure.
+- MeshHub saturation plateaus at ~176k msg/s — the machine's ~27 usable
+  cores and GC are the limit, not a hub mechanism (zero rejections, fairness
+  1.02 at the plateau).
+- **The capacity ladder is connection-pool bound, not machinery bound.** At
+  1 600 rotating push destinations the hub's global idle-pool cap
+  (`MaxIdleConns = 1024`) forces re-dials; ladder numbers are therefore a
+  floor for many-destination deployments until the push transport's pool is
+  tuned (see the ladder finding). Sweep/saturation (32 dedicated hosts) show
+  the delivery machinery's actual ceiling: 172–176k msg/s.
+- Machine-state variance between sessions is real (±10–15% on absolute
+  RPS). Push-era disclosure: the resident inference server that hosts the
+  agent session could not be stopped for the ×3 runs (mailbox-era canonical
+  runs had it off); it was idle during all runs, but run 2 was still a
+  contended window (~15–25% lower across the board) — medians absorb it.
+  The mailbox-era publish fan-out spread disclosure (6–7× under the resident
+  server, parked pollers) does not carry over: push-era publish numbers are
+  tight across runs (s50: 3 279–3 336).
+- Short-window scenarios (burst ~3–5 ms windows, batch arms ≤45 ms) vary up
+  to ~2× between cold and warm process states; the 3 s ladder, 5 s sweep and
+  6 s saturation windows are stable (clean runs agree within ±3%).
+- Toolchain: push-era runs used Go 1.27.5; the historical sections were
+  measured on 1.27.4. Cross-era comparisons inherit that minor difference.

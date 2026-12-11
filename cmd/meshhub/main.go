@@ -51,8 +51,12 @@ func main() {
 	starting.Message = "Starting up..."
 	logger.Info(starting)
 
-	// Create Core
-	coreInstance := core.NewCore()
+	// Create Core, forwarding the request path's in-flight capacity and
+	// delivery-backstop knobs from configuration.
+	coreInstance := core.NewCore(
+		core.WithMaxInflightRequests(cfg.MaxInflightRequests),
+		core.WithPushDeliveryTimeout(cfg.PushDeliveryTimeout),
+	)
 
 	// Start Core
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.StartupTimeout)

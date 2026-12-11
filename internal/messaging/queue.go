@@ -159,37 +159,6 @@ func (q *InstanceQueue) DequeueWithTimeout(ctx context.Context, timeout time.Dur
 	}
 }
 
-// DequeueOrWakeup attempts a non-blocking dequeue and, when the queue is
-// empty, returns the queue's current wakeup channel so the caller can park on
-// it alongside other wake sources (the poller multiplexes the request mailbox
-// and the event queue). The wakeup channel is captured under the same lock as
-// the empty check, pairing with EnqueueWithOwner's close-and-replace: no
-// wakeup can be missed. removed reports whether the queue has been removed
-// (deregistration/shutdown) — a removed queue never delivers.
-func (q *InstanceQueue) DequeueOrWakeup() (*MessageEnvelope, chan struct{}, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if q.state == QueueRemoved {
-		return nil, nil, true
-	}
-	if len(q.queue) > 0 {
-		entry := q.queue[0]
-		q.queue = q.queue[1:]
-		if entry.owner != nil {
-			entry.owner.ReleaseRef()
-		}
-		return entry.msg, nil, false
-	}
-	return nil, q.wakeup, false
-}
-
-// RemovalDone exposes the queue's removal channel for pollers parking on
-// multiple wake sources.
-func (q *InstanceQueue) RemovalDone() <-chan struct{} {
-	return q.done
-}
-
 // Len returns the current number of messages in the queue.
 func (q *InstanceQueue) Len() int {
 	q.mu.Lock()
@@ -261,10 +230,6 @@ type GenerationProvider interface {
 
 	// ValidatePoll atomically validates the registration identity for polling.
 	ValidatePoll(serviceID, instanceID string, generation uint64) (interface{}, error)
-
-	// ValidateAndDeliverResponse atomically validates the registration identity and
-	// executes the response delivery function under the Registry lock.
-	ValidateAndDeliverResponse(serviceID, instanceID string, generation uint64, fn func() bool) bool
 }
 
 // NewQueueManager creates a new QueueManager with the specified queue capacity.

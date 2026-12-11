@@ -106,6 +106,14 @@ type LogRecord struct {
 	// empty.
 	Source      string `json:"source,omitempty"`
 	Destination string `json:"destination,omitempty"`
+
+	// BatchSize marks a request-path record produced from a batch call: the
+	// number of envelopes multiplexed in that single HTTP call. A batch emits
+	// one record per envelope — each logical exchange keeps its own
+	// trace/source/destination — and every record of the call carries the
+	// call's shared Status and DurationMs (individual leg latencies are not
+	// measured at this layer). Zero (omitted) for every non-batch record.
+	BatchSize int `json:"batch_size,omitempty"`
 }
 
 // logRecordRegistry is the single SilentJSON registry for LogRecord.

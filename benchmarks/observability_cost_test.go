@@ -19,8 +19,8 @@ import (
 var gcFloor []byte
 
 // TestObsCost_LoggingAB measures the price of logging and the observability
-// sink by running the same closed-loop workload (8 callers, 5 s, 32 responder
-// instances with 25 ms poll windows) under three configurations:
+// sink by running the same closed-loop workload (8 callers, 5 s, 32 push
+// responder instances) under three configurations:
 //
 //	cfg1 — logger to io.Discard, no processor (transport/core baseline);
 //	cfg2 — logger to /dev/null, no processor (adds the per-record SilentJSON
@@ -30,8 +30,10 @@ var gcFloor []byte
 //	        installs (adds the drop-oldest handoff and the drain goroutine's
 //	        Processor.Add cost).
 //
-// Every request/response cycle emits ~3 log records (http.request,
-// http.poll, http.response), so the delta between cfg1 and cfg2 is the
+// Every request/response exchange emits ~2 log records on the hub (the
+// http.request entry and its closing http.response record for the sender's
+// call; the hub→destination push itself is visible through the destination's
+// own http.response record), so the delta between cfg1 and cfg2 is the
 // logging price on the hot path, and cfg2 → cfg3 is the observability price.
 // Production typically writes to stderr (a terminal or a pipe); /dev/null is
 // the cheapest realistic sink and bounds the cost from below.
@@ -64,21 +66,17 @@ func TestObsCost_LoggingAB(t *testing.T) {
 			h := startHarness(t, cfg.opts)
 			c := newClient(t, h.url)
 
-			// mailbox(1): 8 concurrent callers are paired with 32 destination
-			// instances (4x over-provisioning). At 1x provisioning round-robin
-			// drift produces sporadic destination_busy (measured 0.2-8%; 4x
-			// measures zero — see TestTransport_MultiInstance_Routing), which
-			// would pollute the logging-cost A/B with rejection noise.
+			// Under the push model every exchange is pushed and answered;
+			// there is no per-destination backpressure, so the run is strictly
+			// zero-error. The 32-instance provisioning is kept from the
+			// mailbox(1) era for comparability.
 			const respInstances = 32
 			var responders []*responder
 			for i := 0; i < respInstances; i++ {
 				instanceID := fmt.Sprintf("inst-%d", i)
-				registerHealthy(t, c, "svc-bench-obs-resp", instanceID, "echo")
 				responders = append(responders, startResponder(t, c, responderOpts{
 					ServiceID:  "svc-bench-obs-resp",
 					InstanceID: instanceID,
-					Window:     25 * time.Millisecond,
-					AutoStart:  true,
 				}))
 			}
 			defer func() {
@@ -125,9 +123,8 @@ func TestObsCost_LoggingAB(t *testing.T) {
 				t.Logf("BENCH|%s|processor_retained=%d|processor_dropped=%d",
 					cfg.label, h.processor.Len(), h.processor.Dropped())
 			}
-			// Busy tolerance 0.1% per config: measured sustained drift at 4x
-			// is 0.0001-0.023%; see assertCleanRun for the contract.
-			assertCleanRun(t, cfg.label, m, 0.001)
+			// Push model: strictly zero-error (see assertCleanRun).
+			assertCleanRun(t, cfg.label, m)
 		})
 	}
 }

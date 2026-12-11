@@ -10,10 +10,10 @@ It gives a mesh of services four things natively, over plain HTTP:
 3. **Asynchronous pub/sub (auxiliary)** — publishers emit events to topics;
    every subscribed instance receives an independent copy. A secondary,
    lightweight notification mechanism, not an event backbone.
-4. **Reliable in-process delivery mechanics** — direct request handoff into
-   per-instance poll slots (one outstanding request each), round-robin load
-   balancing across healthy instances, and long-poll message retrieval with
-   backpressure.
+4. **Reliable in-process delivery mechanics** — synchronous push delivery to
+   the destination's registered address, round-robin load balancing across
+   healthy instances, and a fixed in-flight capacity whose exhaustion is the
+   only backpressure (typed rejections, never buffering).
 
 MeshHub is a single Go binary with no external dependencies: no database, no
 broker, no message queue infrastructure. All state is in memory (single-node
@@ -67,11 +67,11 @@ retries (see [Reliability](08-reliability.md)).
 - **Operations built in, not bolted on.** Prometheus `/metrics`, `/health/live`
   and `/health/ready` probes, structured NDJSON logging with trace IDs,
   graceful shutdown, and a phased authentication model ship with the binary.
-- **Bounded and predictable.** Mailbox(1) request handoff, bounded event
-  queues, a payload memory budget, registry caps, and pending-request limits
-  mean the hub's resource use is finite and observable by construction —
-  overload surfaces as typed errors (`503 destination_busy` and friends),
-  not as silent degradation.
+- **Bounded and predictable.** A fixed in-flight capacity array, bounded
+  event queues, a payload memory budget, and registry caps mean the hub's
+  resource use is finite and observable by construction — overload surfaces
+  as typed errors (`503 capacity_exhausted` and friends), not as silent
+  degradation.
 - **Honest semantics.** At-most-once delivery, in-memory state, explicit
   failure reporting. MeshHub states precisely what it guarantees and what it
   does not (see [Reliability](08-reliability.md)) — no hidden retries, no
@@ -85,8 +85,9 @@ retries (see [Reliability](08-reliability.md)).
   secure, monitor, patch, and upgrade — and less of them on the critical path
   of every request.
 - **Faster time to market.** A typed Go SDK reduces integration to a
-  register → heartbeat → send/poll loop. A caller's request/response is one
-  blocking call with correlated results; no per-integration plumbing code.
+  register → heartbeat → send loop. A caller's request/response is one
+  blocking call whose body is the correlated response; no per-integration
+  plumbing code.
 - **Lower operational burden.** Health probes, metrics, structured logs, and
   graceful shutdown are built in from day one; capacity limits are explicit
   configuration, not surprises under load.
@@ -129,10 +130,11 @@ Typical fits:
 - **HTTP-first, performance-conscious.** HTTP is chosen for its universality,
   compatibility with the security infrastructure a team already operates, and
   ease of integration — not as a trade-off against speed. Benchmarks
-  demonstrate 48.7k–59.7k completed request/response exchanges per second on
-  a 32-core test machine under the documented saturation scenarios, with zero
-  observed errors (see [Performance](07-performance.md)).
-- **Operational simplicity.** One binary, one config file, six environment
+  demonstrate over 170k completed request/response exchanges per second on a
+  32-core test machine with zero rejections (canonical medians of 3
+  full-suite runs under the synchronous-push model; see
+  [Performance](07-performance.md)).
+- **Operational simplicity.** One binary, one config file, eight environment
   variables, built-in metrics and probes.
 - **Honest semantics.** MeshHub does not pretend to guarantee what it does
   not provide (see [Reliability](08-reliability.md)).
@@ -152,9 +154,10 @@ current design.
 - `Heartbeat` — keeps an instance `healthy`; only healthy instances are
   routable and pollable. Timeout-based detection removes stale instances from
   routing (default 30 s timeout, checker runs at 1/4 of the interval).
-- `Deregister` — explicit removal; seals the instance's poll slot (drains the
-  mailbox, wakes parked pollers), cleans up pending requests and
-  subscriptions.
+- `Deregister` — explicit removal; the instance immediately leaves routing
+  and polling. In-flight pushes to it complete or fail on their own (the
+  synchronous call carries its own outcome), and subscriptions are cleaned
+  up.
 - Discovery — list services, instances, and topics; instance and
   subscription listings carry full field data (wire shapes in
   [HTTP API](04-http-api.md#service-registry-endpoints)).
@@ -162,17 +165,22 @@ current design.
 ### Request/response
 
 - A caller sends a `Type=request` envelope with a destination service and
-  method; MeshHub routes it to a healthy instance (round-robin) and hands it
-  off **directly** into that instance's poll slot — a mailbox holding one
-  outstanding request. A second concurrent request to the same instance is
-  rejected immediately with `503 destination_busy` (backpressure by
-  rejection, never by buffering); scale hot destinations with more instances.
-- The SDK's `SendRequest` is **one blocking call**: the response envelope is
-  returned in the POST body of the original request.
-- Correlation via `ParentID` and `TraceID`; the responder builds the response
-  with the same ParentID/TraceID and a fresh MessageID.
-- Multi-field validation on response delivery (ParentID, TraceID, method,
-  source/destination) prevents mismatched or spoofed responses.
+  method; MeshHub routes it to a healthy instance (round-robin), claims one
+  in-flight capacity slot, and **pushes** the envelope to that instance's
+  registered address over a single synchronous HTTP POST (the SDK push
+  handler, mounted at `/meshhub/request`).
+- The destination's application handler runs **inside the push call**; its
+  business response is that call's HTTP response and comes back inline —
+  the SDK's `SendRequest` is one blocking call whose POST body is the
+  response envelope.
+- The call boundary **is** the correlation: there is no pending state, no
+  lookup, and nothing that can go stale. `ParentID`/`TraceID` are echoed by
+  the push handler for tracing and analytics; `message_id` is informational
+  (duplicates are harmless).
+- The in-flight capacity array (default 65,536 slots) is the only
+  backpressure: a request arriving when the array is full is rejected
+  immediately with `503 capacity_exhausted` — never buffered; scale hot
+  destinations with more instances.
 
 ### Pub/Sub
 
@@ -194,24 +202,26 @@ exactly one instance, or deduplicate on the consumer side.
 
 ### Delivery mechanics
 
-- **Direct request handoff, no queueing.** Each instance's poll slot holds at
-  most one outstanding request (buffered(1) mailbox); a concurrent second
-  request is rejected immediately with `503 destination_busy`. Pub/sub events
-  keep the per-instance bounded queue (default capacity 1000); event enqueue
-  is non-blocking and fails when full.
-- **Long-poll retrieval** (`Poll`) — the receiver blocks server-side until a
-  message arrives or the window expires; a 408 timeout is a normal idle
-  outcome, not an error.
+- **Synchronous push, no queueing.** A request exists only inside the two
+  in-flight HTTP calls that carry it (sender→hub, hub→destination). The
+  fixed in-flight capacity array is the only structural bound; a full array
+  rejects immediately with `503 capacity_exhausted`. Pub/sub events keep the
+  per-instance bounded queue (default capacity 1000); event enqueue is
+  non-blocking and fails when full.
+- **Long-poll event retrieval** (`Poll`) — pub/sub only; the receiver blocks
+  server-side until an event arrives or the window expires, and a 408
+  timeout is a normal idle outcome, not an error.
 - **Round-robin load balancing** across healthy instances of the destination
-  service.
+  service; a destination that accepts a push but never answers fails the
+  exchange with `504 delivery_timeout` after the delivery backstop (default
+  30 s).
 
 ### Operations
 
 - Health probes: `GET /health/live` (process alive), `GET /health/ready`
   (ready for traffic); legacy `GET /health` retained.
 - Prometheus metrics at `GET /metrics`: request rates, latency histograms,
-  queue depths, active/long-poll gauges, admission rejections, pub/sub
-  fan-out outcomes.
+  queue depths, long-poll gauges, rejections, pub/sub fan-out outcomes.
 - Structured JSON logging with trace IDs.
 - Graceful shutdown on SIGINT/SIGTERM with a bounded drain timeout.
 - Authentication in phases: `observe` (pass-through), `protected`, `full`
@@ -230,21 +240,19 @@ each other directly.
 flowchart LR
     subgraph Mesh["Service mesh"]
         S1[Service A<br/>SDK client]
-        S2[Service B<br/>SDK client]
+        S2[Service B<br/>SDK client + push handler]
         S3[Service C<br/>SDK client]
     end
 
     subgraph MH["MeshHub (single process)"]
         T[HTTP Transport<br/>/v1/... endpoints]
-        CORE[Core<br/>facade: validation,<br/>routing, correlation]
+        CORE[Core<br/>facade: validation,<br/>routing]
         REG[Registry<br/>services, instances,<br/>heartbeats, generations]
         RT[Router<br/>round-robin over<br/>healthy instances]
-        MSG[Messaging]
-        QM[QueueManager<br/>event FIFOs + poll slots]
-        PR[PendingRegistry<br/>request/response correlation]
+        MSG[Messaging<br/>synchronous push,<br/>in-flight capacity array]
+        QM[QueueManager<br/>event FIFOs]
         SM[SubscriptionManager<br/>topic fan-out]
         MSG --- QM
-        MSG --- PR
         MSG --- SM
         CORE --- REG
         CORE --- RT
@@ -252,28 +260,28 @@ flowchart LR
         T --- CORE
     end
 
-    S1 -- "register / heartbeat / send / poll / publish" --> T
-    S2 -- "register / heartbeat / poll / respond" --> T
+    S1 -- "register / heartbeat / send / publish / poll" --> T
     S3 -- "register / heartbeat / subscribe / publish" --> T
+    S2 -- "register with address / heartbeat" --> T
+    MSG -- "push request / business response" --> S2
 ```
 
 ### Request/response round-trip
 
 One caller operation = one blocking POST. One responder operation = one
-long-poll GET + one response POST.
+push call answered from inside the application handler.
 
 ```mermaid
 sequenceDiagram
     participant C as Caller (SDK SendRequest)
     participant H as MeshHub
-    participant R as Responder (SDK Poll + DeliverResponse)
+    participant R as Responder (SDK push handler)
 
     C->>H: POST /v1/messages/request (blocks)
-    H->>H: validate, route to healthy instance (round-robin), hand off to poll slot
-    R->>H: GET /v1/messages/poll (long-poll)
-    H-->>R: request envelope
-    R->>H: POST /v1/messages/response (ParentID/TraceID match)
-    H->>H: resolve pending request, validate correlation
+    H->>H: validate, route to healthy instance (round-robin), claim capacity slot
+    H->>R: POST <address>/meshhub/request (synchronous push)
+    R->>R: application handler runs
+    R-->>H: response envelope (the push call's HTTP response)
     H-->>C: response envelope returned in the original POST body
 ```
 
@@ -309,13 +317,13 @@ without explicit justification:
 | 3 | **HTTP as primary transport** | Universally supported, debuggable, works with existing infrastructure |
 | 4 | **Core as central facade** | Single entry point for validation, logging, error handling |
 | 5 | **Interface-based components** | Testability, mock implementations, dependency injection |
-| 6 | **Mailbox(1) direct handoff; bounded event queues** | Backpressure by rejection on the request path (no buffering, no hidden latency), bounded memory, FIFO ordering for events |
+| 6 | **Synchronous push; bounded event queues** | No buffering and no hidden latency on the request path; the fixed in-flight capacity array is the only structural backpressure (`503 capacity_exhausted`); event memory is bounded with FIFO ordering |
 | 7 | **Round-robin load balancing** | Simple, fair distribution across healthy instances |
 | 8 | **Heartbeat-based health detection** | Explicit liveness reporting; unhealthy instances excluded from routing |
-| 9 | **ParentID/TraceID correlation** | Request/response matching and trace propagation without extra infrastructure |
+| 9 | **Call-boundary correlation; ParentID/TraceID echo** | The synchronous push call *is* the correlation — no pending state can go stale; ParentID/TraceID propagate end-to-end for tracing and analytics |
 | 10 | **At-most-once delivery** | No ACKs, retries, or redelivery; messages are lost if the hub crashes before delivery |
 | 11 | **Topic fan-out pub/sub (auxiliary)** | Independent copy per subscribed instance; no consumer groups; not an event backbone — a secondary notification mechanism around the request/response core |
-| 12 | **Long-poll retrieval** | Works with plain HTTP infrastructure; no WebSocket/SSE needed |
+| 12 | **Long-poll event retrieval** | Works with plain HTTP infrastructure; no WebSocket/SSE needed (pub/sub only — requests are pushed) |
 
 ---
 

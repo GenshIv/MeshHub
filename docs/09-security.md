@@ -19,12 +19,15 @@ The current architecture rests on four principles:
    at issuance.
 3. **Generation binding at operation time.** Registrations carry a
    monotonically increasing generation; operations validate it when they act
-   (heartbeat, unregister, poll binding, response authorization), not at
-   authentication time.
-4. **Server-side response authorization.** A response is accepted only from
-   the exact responder identity (service, instance, generation) that the
-   router tagged onto the pending request — validated and completed under
-   the registry lock (no TOCTOU).
+   (heartbeat, unregister, poll binding), not at authentication time.
+4. **Push-direction trust (a deployment concern).** The hub delivers a
+   request by pushing it, over a direct HTTP call, to the destination
+   instance's registered `address`. The hub does not authenticate itself to
+   the destination — it transits the caller's credential in the envelope's
+   `auth` field (or the caller's explicit per-destination key) and leaves
+   validation to the destination. Whether the network path hub→destination
+   is trustworthy is the deployer's concern: keep both sides on the private
+   network (or add TLS/proxy controls there).
 
 **Owner decision (2026-12-07):** external bearer tokens (JWT, HS256) are
 accepted in addition to `mh_` credentials and are transited to message
@@ -43,7 +46,7 @@ Configured via `auth_phase` / `MESHUB_AUTH_PHASE`
 | Phase | Behavior |
 |-------|----------|
 | `observe` (default) | **Complete pass-through.** No credential evaluation at all — zero auth cost. Identity comes from body/query fields. (Older design docs described "evaluate, log, allow"; the code does not evaluate in observe.) |
-| `protected` | Auth required on exactly the 9 operation endpoints: `/v1/messages/request`, `/response`, `/poll`, `/publish`, `/v1/services/register`, `/heartbeat`, `/unregister`, `/v1/topics/subscribe`, `/unsubscribe`. Discovery GETs stay anonymous. |
+| `protected` | Auth required on exactly the 8 operation endpoints: `/v1/messages/request`, `/poll`, `/publish`, `/v1/services/register`, `/heartbeat`, `/unregister`, `/v1/topics/subscribe`, `/unsubscribe`. Discovery GETs stay anonymous. |
 | `full` | Everything except health, metrics, and `/v1/auth/*` requires a credential. Note: observability **data** endpoints then require both a service credential and the admin secret. |
 
 Always anonymous in every phase: `/health`, `/health/live`,
@@ -70,7 +73,6 @@ Rejection: `401 {"error":"unauthorized","message":...}`.
 | poll | queue identity taken from the principal; query params ignored |
 | register / heartbeat / unregister / subscribe / unsubscribe | principal must equal the body identity → else `403 identity_mismatch` |
 | request / publish | envelope `source` must equal the principal's service → else `403 source_mismatch` |
-| response delivery | responder authorized against the pending request's expected (service, instance, generation) |
 
 Heartbeat/unregister also require a non-zero generation, validated
 atomically by the registry (the sole generation authority); stale generations
@@ -212,22 +214,27 @@ States: `ACTIVE → GRACE → EXPIRED`, plus `REVOKED`.
 | Service count | 1,000 | registry, at registration |
 | Instances per service | 100 | registry, at registration |
 | Total instances | 10,000 | registry, at registration |
-| Per-instance queue | 1,000 messages | non-blocking enqueue; overflow rejected |
-| Payload memory budget | 512 MiB aggregate | atomic reserve/release before admission |
-| Pending requests | 10,000 | atomic, per service AND global; tokens released on every terminal path |
+| Per-instance event queue | 1,000 messages | non-blocking enqueue; overflow rejected (pub/sub only — the request path never queues) |
+| Payload memory budget | 512 MiB aggregate | atomic reserve/release on event enqueue (pub/sub only) |
+| In-flight requests | 65,536 (`max_inflight_requests`) | fixed CAS slot array, global; full → `503 capacity_exhausted` |
+| Push delivery backstop | 30 s (`push_delivery_timeout`) | a silent destination fails the exchange with `504 delivery_timeout` |
 | Request body (message + lifecycle endpoints) | `max_body_size_bytes` (default 10 MiB) | `MaxBytesReader` → `413` |
+| Push body (destination side) | 10 MiB | SDK `PushHandler` → `413` |
 | Admin request body | 1 KiB | `MaxBytesReader` → `413` |
 | Admin rate limits | 10/min issuance, 30/min ops per IP | sliding window → `429` |
 | Heartbeat timeout | 30 s | stale instances marked `unhealthy` (never auto-removed) |
-| Poll window | clamped to `write_timeout − write_timeout/6` | silent clamp (fix T-2) |
+| Poll window (events) | clamped to `write_timeout − write_timeout/6` | silent clamp (fix T-2) |
 | Credential grace | 24 h | rotation |
 
 ### Not implemented (specified in the security baseline, absent in code)
 
-Connection limits, concurrent-request limits, per-instance/aggregate poll
-limits, unhealthy-instance eviction TTL, subscription/topic limits,
-per-service issuance limiting, auth-failure rate limiting. The system's
-primary defense against these remains network-level isolation (below).
+Connection limits, per-service/per-caller request quotas, per-instance/
+aggregate poll limits, unhealthy-instance eviction TTL, subscription/topic
+limits, per-service issuance limiting, auth-failure rate limiting. The
+in-flight capacity array bounds the hub's global concurrency structurally,
+but it is not a policy limit (no per-caller or per-service shares). The
+system's primary defense against these remains network-level isolation
+(below).
 
 ---
 
@@ -278,21 +285,29 @@ Documented, measured, and not fixed pending separate approval:
 |----|----------|---------|------------------|
 | S-4 | P3 | Credential lookup O(N) when auth enforced | fleet sizes within registry caps keep N small |
 | S-5 | P3 | Admin rate limiters use a global mutex + O(IPs) cleanup | admin endpoints are off the hot path |
-| S-3 | P3 | Single-responder loop caps ~7–8k RPS per instance | run more instances (operational, not security) |
+| — | P3 | The hub→destination push is plain HTTP and unauthenticated at the network level; the destination trusts the push path (transit credential optional, destination-side validation its own concern) | keep hub and destinations on a trusted private network; add TLS/proxy controls on the push path at deployment level |
 
 Resolved during the audit: T-1/S-1 (poll wakeup collapse), T-2 (poll window
 clamp), M-1 (serialization pooling) — see
 [Performance](07-performance.md#optimizations-applied-during-the-audit).
 
+Resolved by the push delivery model: S-3 (single-responder serial poll→
+respond loop capped per-instance RPS) — there is no serial loop anymore; a
+destination handles pushes concurrently through its own HTTP server. E-4
+(callers trusted to emit globally unique MessageIDs) — IDs are informational,
+correlation happens through the synchronous call, duplicates are harmless.
+
 Fixed 2026-12-07: E-1 (request-path errors now carry typed codes — 507
 queue_full, 503 no_healthy_instances/budget_exceeded/pending_limit_exceeded,
 404 not_found, 408, 499; see
-[HTTP API](04-http-api.md#error-contract). 507 queue_full was later
-superseded by 503 destination_busy when the request queue was removed —
-requests are handed off directly, never buffered); E-2 (admission rejections are
-typed `503` codes, no longer flattened to 500); M-3/H-1 (all five lifecycle
-endpoints enforce `max_body_size_bytes` via `MaxBytesReader` → `413`,
-closing the unauthenticated observe-phase memory-exhaustion vector).
+[HTTP API](04-http-api.md#error-contract). The code set moved on twice since:
+507 queue_full was superseded by 503 destination_busy when the request queue
+was removed, and by 503 capacity_exhausted / 502 delivery_failed /
+504 delivery_timeout when delivery became a synchronous push); E-2
+(admission rejections are typed `503` codes, no longer flattened to 500);
+M-3/H-1 (all five lifecycle endpoints enforce `max_body_size_bytes` via
+`MaxBytesReader` → `413`, closing the unauthenticated observe-phase
+memory-exhaustion vector).
 
 ---
 
@@ -306,7 +321,9 @@ closing the unauthenticated observe-phase memory-exhaustion vector).
 5. MeshHub on a private network; TLS + body limits + IP allowlists at a
    reverse proxy.
 6. `/metrics` and `/v1/observability/*` firewalled from untrusted networks.
-7. Clients generate globally unique MessageIDs (the server trusts callers —
-   duplicate IDs corrupt correlation; finding E-4).
+7. The destination's push endpoint (`address` + `/meshhub/request`) is a
+   network-facing HTTP server the hub calls directly — firewall and route it
+   per your trust model; the hub does not authenticate itself to it (finding
+   table above).
 8. Remember: credentials do not survive a hub restart (in-memory store) —
    re-issue or re-provision after restarts.

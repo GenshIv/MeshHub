@@ -25,14 +25,13 @@ import (
 // these values before calling the methods below; the package intentionally
 // has no knowledge of the concrete routes themselves.
 const (
-	RouteMessagesRequest  = "/v1/messages/request"
-	RouteMessagesResponse = "/v1/messages/response"
-	RouteMessagesPoll     = "/v1/messages/poll"
-	RouteMessagesPublish  = "/v1/messages/publish"
-	RouteServices         = "/v1/services"
-	RouteTopics           = "/v1/topics"
-	RouteAuth             = "/v1/auth/{path}"
-	RouteHealth           = "/health"
+	RouteMessagesRequest = "/v1/messages/request"
+	RouteMessagesPoll    = "/v1/messages/poll"
+	RouteMessagesPublish = "/v1/messages/publish"
+	RouteServices        = "/v1/services"
+	RouteTopics          = "/v1/topics"
+	RouteAuth            = "/v1/auth/{path}"
+	RouteHealth          = "/health"
 	// RouteOther is the bounded fallback label for any path the middleware
 	// does not recognize.
 	RouteOther = "other"

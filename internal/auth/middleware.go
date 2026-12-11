@@ -242,7 +242,6 @@ func (c MiddlewareConfig) authenticateRequest(r *http.Request) (*Principal, stri
 func isProtectedOperation(path string) bool {
 	// Protected operations (Phase 2):
 	// - POST /v1/messages/request
-	// - POST /v1/messages/response
 	// - GET /v1/messages/poll
 	// - POST /v1/messages/publish
 	// - POST /v1/services/register
@@ -253,7 +252,6 @@ func isProtectedOperation(path string) bool {
 
 	switch path {
 	case "/v1/messages/request",
-		"/v1/messages/response",
 		"/v1/messages/poll",
 		"/v1/messages/publish",
 		"/v1/services/register",

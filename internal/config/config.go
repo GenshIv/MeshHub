@@ -5,7 +5,7 @@
 //
 //  1. environment variables (MESHUB_ADDRESS, MESHHUB_ADMIN_SECRET,
 //     MESHUB_AUTH_PHASE, MESHUB_LOG_LEVEL, MESHUB_JWT_SECRET,
-//     MESHUB_BATCH_MAX_REQUESTS),
+//     MESHUB_BATCH_MAX_REQUESTS, MESHUB_MAX_INFLIGHT_REQUESTS),
 //  2. a flat JSON config file (MESHUB_CONFIG pointing at the file),
 //  3. the built-in defaults (Default).
 //
@@ -52,6 +52,11 @@ const (
 	// EnvBatchMaxRequests overrides the maximum number of envelopes accepted
 	// in one batch request (JSON array body on /v1/messages/request).
 	EnvBatchMaxRequests = "MESHUB_BATCH_MAX_REQUESTS"
+	// EnvMaxInflightRequests overrides the size of the request path's in-flight
+	// capacity array — the structural bound on concurrent request exchanges. A
+	// full array rejects new requests with capacity_exhausted (503) instead of
+	// buffering them.
+	EnvMaxInflightRequests = "MESHUB_MAX_INFLIGHT_REQUESTS"
 )
 
 // auth phase lookup. Lowercase values map to the enforcement phases.
@@ -91,6 +96,18 @@ type Config struct {
 	// MaxBatchRequests bounds the number of envelopes accepted in one batch
 	// request (JSON array body on /v1/messages/request).
 	MaxBatchRequests int
+	// MaxInflightRequests is the size of the request path's in-flight capacity
+	// array: the structural bound on concurrent request exchanges. Each in-flight
+	// push occupies one slot; a full array rejects new requests with
+	// capacity_exhausted (503) rather than buffering. The array size is also the
+	// request path's memory bound (slots × per-message body limit).
+	MaxInflightRequests int
+	// PushDeliveryTimeout is the backstop on how long a single push waits for the
+	// destination to complete the exchange. The sender's own context always
+	// governs first (a disconnected sender cancels its push); this only bounds
+	// exchanges against a destination that accepts the connection but never
+	// answers.
+	PushDeliveryTimeout time.Duration
 	// AuthPhase is the authentication enforcement phase (observe/protected/full).
 	AuthPhase auth.AuthPhase
 	// AdminSecret is the administrative secret. An empty value disables the
@@ -107,7 +124,8 @@ type Config struct {
 
 // Default returns the built-in default configuration. The values are the same
 // as the historical hardcoded/ServerConfig defaults (address ":8080",
-// 30s/30s/120s timeouts, 15s shutdown, 10s startup, 10 MiB max body, observe
+// 30s/30s/120s timeouts, 15s shutdown, 10s startup, 10 MiB max body, 100 batch
+// envelopes, 65536 in-flight capacity slots, 30s push delivery timeout, observe
 // auth phase, info log level, admin endpoints disabled).
 func Default() Config {
 	return Config{
@@ -119,10 +137,15 @@ func Default() Config {
 		StartupTimeout:   10 * time.Second,
 		MaxBodySizeBytes: 10 * 1024 * 1024,
 		MaxBatchRequests: 100,
-		AuthPhase:        auth.PhaseObserve,
-		AdminSecret:      "",
-		JWTSecret:        "",
-		LogLevel:         logging.LevelInfo,
+		// Matches messaging.DefaultInflightCapacity and
+		// messaging.DefaultPushDeliveryTimeout; config owns the effective value
+		// because main.go passes it through to the core at startup.
+		MaxInflightRequests: 65536,
+		PushDeliveryTimeout: 30 * time.Second,
+		AuthPhase:           auth.PhaseObserve,
+		AdminSecret:         "",
+		JWTSecret:           "",
+		LogLevel:            logging.LevelInfo,
 	}
 }
 
@@ -136,18 +159,20 @@ func (c *Config) AdminEnabled() bool {
 // null keys (nil → default) from explicitly-set keys (including explicit
 // empty strings, which are validation errors).
 type fileConfig struct {
-	Address          *string `json:"address"`
-	ReadTimeout      *string `json:"read_timeout"`
-	WriteTimeout     *string `json:"write_timeout"`
-	IdleTimeout      *string `json:"idle_timeout"`
-	ShutdownTimeout  *string `json:"shutdown_timeout"`
-	StartupTimeout   *string `json:"startup_timeout"`
-	MaxBodySizeBytes *int64  `json:"max_body_size_bytes"`
-	MaxBatchRequests *int    `json:"max_batch_requests"`
-	AuthPhase        *string `json:"auth_phase"`
-	AdminSecret      *string `json:"admin_secret"`
-	JWTSecret        *string `json:"jwt_secret"`
-	LogLevel         *string `json:"log_level"`
+	Address             *string `json:"address"`
+	ReadTimeout         *string `json:"read_timeout"`
+	WriteTimeout        *string `json:"write_timeout"`
+	IdleTimeout         *string `json:"idle_timeout"`
+	ShutdownTimeout     *string `json:"shutdown_timeout"`
+	StartupTimeout      *string `json:"startup_timeout"`
+	MaxBodySizeBytes    *int64  `json:"max_body_size_bytes"`
+	MaxBatchRequests    *int    `json:"max_batch_requests"`
+	MaxInflightRequests *int    `json:"max_inflight_requests"`
+	PushDeliveryTimeout *string `json:"push_delivery_timeout"`
+	AuthPhase           *string `json:"auth_phase"`
+	AdminSecret         *string `json:"admin_secret"`
+	JWTSecret           *string `json:"jwt_secret"`
+	LogLevel            *string `json:"log_level"`
 }
 
 // knownKeys lists every accepted top-level key. Unknown keys are rejected
@@ -157,7 +182,7 @@ func isKnownKey(key string) bool {
 	case "address",
 		"read_timeout", "write_timeout", "idle_timeout",
 		"shutdown_timeout", "startup_timeout", "max_body_size_bytes",
-		"max_batch_requests",
+		"max_batch_requests", "max_inflight_requests", "push_delivery_timeout",
 		"auth_phase", "admin_secret", "jwt_secret", "log_level":
 		return true
 	}
@@ -243,6 +268,7 @@ func load(filePath string, getenv func(string) string) (*Config, error) {
 		{"idle_timeout", raw.IdleTimeout, &cfg.IdleTimeout},
 		{"shutdown_timeout", raw.ShutdownTimeout, &cfg.ShutdownTimeout},
 		{"startup_timeout", raw.StartupTimeout, &cfg.StartupTimeout},
+		{"push_delivery_timeout", raw.PushDeliveryTimeout, &cfg.PushDeliveryTimeout},
 	} {
 		if spec.val == nil {
 			continue
@@ -282,6 +308,24 @@ func load(filePath string, getenv func(string) string) (*Config, error) {
 		return nil, fmt.Errorf("invalid configuration: field \"max_batch_requests\" (%s): must be greater than zero, got %d", batchOrigin, batchVal)
 	}
 	cfg.MaxBatchRequests = batchVal
+
+	// --- max inflight requests (env > file > default) ---
+	envMaxInflight := getenv(EnvMaxInflightRequests)
+	inflightVal, inflightOrigin := cfg.MaxInflightRequests, "default"
+	if raw.MaxInflightRequests != nil {
+		inflightVal, inflightOrigin = *raw.MaxInflightRequests, fileOrigin
+	}
+	if envMaxInflight != "" {
+		parsed, err := strconv.Atoi(envMaxInflight)
+		if err != nil {
+			return nil, fmt.Errorf("invalid configuration: field \"max_inflight_requests\" (environment variable %s): must be an integer, got %q", EnvMaxInflightRequests, envMaxInflight)
+		}
+		inflightVal, inflightOrigin = parsed, "environment variable "+EnvMaxInflightRequests
+	}
+	if inflightOrigin != "default" && inflightVal <= 0 {
+		return nil, fmt.Errorf("invalid configuration: field \"max_inflight_requests\" (%s): must be greater than zero, got %d", inflightOrigin, inflightVal)
+	}
+	cfg.MaxInflightRequests = inflightVal
 
 	// --- auth phase (env > file > default) ---
 	phaseStr, phaseOrigin := "", "default"

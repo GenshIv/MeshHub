@@ -27,7 +27,7 @@ import (
 
 // 1. Depth rises after enqueues; one message per enqueue.
 func TestTotalQueueDepthRisesAfterEnqueue(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -55,7 +55,7 @@ func TestTotalQueueDepthRisesAfterEnqueue(t *testing.T) {
 
 // 2. Depth sums across instances.
 func TestTotalQueueDepthAcrossInstances(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -88,7 +88,7 @@ func TestTotalQueueDepthAcrossInstances(t *testing.T) {
 
 // 3. Depth falls after a dequeue.
 func TestTotalQueueDepthAfterDequeue(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -125,7 +125,7 @@ func TestTotalQueueDepthAfterDequeue(t *testing.T) {
 // IsRemoved() flag is set with the map entry still present — the exact case
 // the defensive check in TotalDepth guards.
 func TestTotalQueueDepthSkipsRemovedShadowQueue(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -160,7 +160,7 @@ func TestTotalQueueDepthSkipsRemovedShadowQueue(t *testing.T) {
 // 5. Depth sums only over queues that are still active after a wildcard
 // deregistration — removed queues are dropped from the map entirely.
 func TestTotalQueueDepthAfterWildcardDeregistration(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -186,7 +186,7 @@ func TestTotalQueueDepthAfterWildcardDeregistration(t *testing.T) {
 
 // 6. Concurrent readers and writers; the race detector validates the accessor.
 func TestTotalQueueDepthConcurrentAccess(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(100, 0, 0)
+	msg, reg := newTestMessagingWithCap(100, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()

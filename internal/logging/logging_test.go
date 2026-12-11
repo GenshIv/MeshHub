@@ -44,6 +44,7 @@ func TestLogRecordMarshalRoundtrip(t *testing.T) {
 		InstanceID: "inst-a",
 		RemoteAddr: "127.0.0.1:1234",
 		Error:      "some error",
+		BatchSize:  7,
 	}
 
 	buf := make([]byte, 0, 512)

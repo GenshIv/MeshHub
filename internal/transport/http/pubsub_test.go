@@ -19,7 +19,6 @@ func newPubSubTestServer(t *testing.T, coreInstance core.Core) *httptest.Server 
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages/request", server.handleMessageRequest)
-	mux.HandleFunc("/v1/messages/response", server.handleMessageResponse)
 	mux.HandleFunc("/v1/messages/poll", server.handlePollQueue)
 	mux.HandleFunc("/v1/messages/publish", server.handlePublishEvent)
 	mux.HandleFunc("/v1/services/register", server.handleRegister)

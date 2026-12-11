@@ -25,7 +25,7 @@ import (
 
 // 1. Actual queue length for a registered instance in its current generation.
 func TestOD2_GetQueueLengthActualLength(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -49,7 +49,7 @@ func TestOD2_GetQueueLengthActualLength(t *testing.T) {
 
 // 2. Returns 0 for an unknown instance (never registered).
 func TestOD2_GetQueueLengthUnknownInstance(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -62,7 +62,7 @@ func TestOD2_GetQueueLengthUnknownInstance(t *testing.T) {
 // 3. Returns 0 after the queue is removed. The instance remains registered, so
 // the generation lookup succeeds; only the queue map entry is gone.
 func TestOD2_GetQueueLengthAfterQueueRemoval(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -89,7 +89,7 @@ func TestOD2_GetQueueLengthAfterQueueRemoval(t *testing.T) {
 
 // 4. Returns the NEW generation's length after deregistration and re-registration.
 func TestOD2_GetQueueLengthAfterReregistration(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(10, 0, 0)
+	msg, reg := newTestMessagingWithCap(10, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()
@@ -138,7 +138,7 @@ func TestOD2_GetQueueLengthAfterReregistration(t *testing.T) {
 // validates that the corrected method never touches the QueueManager map
 // outside its mutex. Bounded iterations; no arbitrary sleeps.
 func TestOD2_GetQueueLengthConcurrentAccess(t *testing.T) {
-	msg, reg := newTestMessagingWithCap(100, 0, 0)
+	msg, reg := newTestMessagingWithCap(100, 0)
 	defer msg.Shutdown()
 	reg.Start()
 	defer reg.Stop()

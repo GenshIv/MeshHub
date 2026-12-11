@@ -1,26 +1,27 @@
 // Command responder is the receiving side of Example A (request/response).
 //
-// It registers itself with MeshHub, waits for requests on its queue, replies
-// to each one, and deregisters on shutdown. It demonstrates:
+// It registers itself with MeshHub — advertising the address requests are
+// pushed to — serves the SDK push handler on that address, and deregisters
+// on shutdown. It demonstrates:
 //
-//   - registration on startup (generation captured for deregistration)
-//   - long polling (Poll) with a short window as the receive loop
-//   - a 408 "timeout" response from Poll as a normal, expected outcome
-//   - request correlation (ParentID / TraceID / identity swap / Method)
-//   - response delivery (DeliverResponse), including the race where the
-//     requester has already given up (404 unknown_pending — logged, not fatal)
-//   - graceful shutdown on SIGINT/SIGTERM with deregistration
+//   - registration with the push Address (the hub delivers requests there)
+//   - sdk.PushHandler: one synchronous HTTP call carries the request in and
+//     the business response out — no polling, no separate response leg
+//   - correlation for observability (ParentID / TraceID echo, done by the SDK)
+//   - graceful shutdown on SIGINT/SIGTERM: deregister first (the hub stops
+//     routing new requests here), then stop the HTTP server
 //
 // It is a deliberately small, readable reference — not a framework.
 package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"reflect"
@@ -59,16 +60,6 @@ func parsePayload(data []byte) (*EchoPayload, error) {
 	return p, nil
 }
 
-// newID returns a unique-enough identifier for a message or a trace. It is not
-// cryptographically security-relevant — only uniqueness is needed.
-func newID(prefix string) string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
-	}
-	return fmt.Sprintf("%s-%x", prefix, b)
-}
-
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -103,7 +94,10 @@ func main() {
 		serviceID  = flag.String("service-id", defaultServiceID, "Service ID to register as")
 		instanceID = flag.String("instance-id", defaultInstanceID, "Instance ID to register as")
 		credential = flag.String("credential", os.Getenv("MESHUB_CREDENTIAL"), "Bearer credential for protected deployments (omit for observe mode)")
-		pollWindow = flag.Duration("poll-timeout", 2*time.Second, "Long-poll window for each receive attempt")
+		// address is advertised to the hub as the push target: the hub POSTs
+		// every routed request to <address> + sdk.PushPath. It must be
+		// reachable from the hub.
+		address = flag.String("address", envOr("MESHUB_ADDRESS_ADVERTISE", "http://localhost:9092"), "Address MeshHub should push requests to (reachable from the hub)")
 	)
 	flag.Parse()
 
@@ -111,6 +105,22 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The push server: one route, the SDK handler. The listen port is taken
+	// from the advertised address; the server binds all interfaces.
+	u, err := url.Parse(*address)
+	if err != nil || u.Port() == "" {
+		log.Fatalf("configuration error: -address must be a URL with a port (e.g. http://localhost:9092): %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(sdk.PushPath, sdk.PushHandler(*serviceID, echoHandler(*serviceID)))
+	srv := &http.Server{Addr: ":" + u.Port(), Handler: mux}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("push server failed: %v", err)
+		}
+	}()
+	log.Printf("push server listening on :%s at %s", u.Port(), *address)
 
 	opts := []sdk.Option{}
 	if *credential != "" {
@@ -122,21 +132,23 @@ func main() {
 	}
 
 	// Register and keep the server-assigned generation — it is the only handle
-	// deregistration needs.
+	// deregistration needs. The Address is what makes this instance a valid
+	// push target for request traffic.
 	reg, err := client.Register(ctx, sdk.RegisterRequest{
 		ServiceID:  *serviceID,
 		InstanceID: *instanceID,
 		Name:       "echo-responder",
 		Version:    "1.0.0",
+		Address:    *address,
 		Methods:    []string{"echo"},
 	})
 	if err != nil {
 		log.Fatalf("registration failed: %v", err)
 	}
-	log.Printf("registered as %s/%s (generation %d)", reg.ServiceID, reg.InstanceID, reg.Generation)
+	log.Printf("registered as %s/%s (generation %d, address %s)", reg.ServiceID, reg.InstanceID, reg.Generation, *address)
 
 	// Registration marks the instance "registered" — NOT "healthy". The server
-	// only routes to and polls instances that are healthy, and marks instances
+	// only routes to and pushes to healthy instances, and marks instances
 	// unhealthy when the heartbeat goes stale (30s timeout). Heartbeat now and
 	// on a cadence to keep the instance healthy.
 	if _, err := client.Heartbeat(ctx, *serviceID, *instanceID, reg.Generation); err != nil {
@@ -145,73 +157,40 @@ func main() {
 	heartbeatDone := make(chan struct{})
 	go heartbeatLoop(ctx, client, *serviceID, *instanceID, reg.Generation, heartbeatDone)
 
-	// Cleanup on shutdown: stop the heartbeat goroutine (and wait for it to
-	// exit), then deregister with a bounded, fresh context so the cleanup is
-	// not cancelled by the shutdown signal itself.
-	defer func() {
-		stop()          // cancel ctx -> heartbeat goroutine exits
-		<-heartbeatDone // wait until no example goroutine remains
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := client.Deregister(shutdownCtx, *serviceID, *instanceID, reg.Generation); err != nil {
-			log.Printf("deregistration failed (the instance may already be gone): %v", err)
-		} else {
-			log.Printf("deregistered")
-		}
-	}()
+	// Wait for the shutdown signal.
+	<-ctx.Done()
+	stop()
 
-	// The receive loop. Poll is a long-poll: it returns when a message arrives
-	// or the window elapses. A 408 "timeout" with code "timeout" is the
-	// normal, expected outcome of an idle window — it is NOT an error condition.
-	for {
-		env, err := client.Poll(ctx, *serviceID, *instanceID, *pollWindow)
+	// Cleanup: stop the heartbeat goroutine (and wait for it to exit), then
+	// deregister with a bounded, fresh context so the cleanup is not cancelled
+	// by the shutdown signal itself, then stop accepting new pushes. Deregister
+	// goes first so the hub stops routing here before the server shuts down.
+	<-heartbeatDone
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Deregister(shutdownCtx, *serviceID, *instanceID, reg.Generation); err != nil {
+		log.Printf("deregistration failed (the instance may already be gone): %v", err)
+	} else {
+		log.Printf("deregistered")
+	}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("push server shutdown: %v", err)
+	}
+}
+
+// echoHandler is the application logic: parse the payload, echo it back.
+// Returning an error fails the exchange (the hub reports a delivery failure
+// to the sender) — business failures would instead travel in the payload.
+func echoHandler(serviceID string) sdk.RequestHandler {
+	return func(ctx context.Context, req *sdk.IncomingRequest) (sdk.RawMessage, error) {
+		payload, err := parsePayload(req.Payload)
 		if err != nil {
-			if ctx.Err() != nil {
-				return // signal received — normal shutdown
-			}
-			var apiErr *sdk.APIError
-			if errors.As(err, &apiErr) && apiErr.Code == "timeout" {
-				continue // idle window — normal
-			}
-			log.Printf("poll error: %v", err)
-			time.Sleep(250 * time.Millisecond) // avoid a tight spin on transient failures
-			continue
+			return nil, fmt.Errorf("parse payload: %w", err)
 		}
+		log.Printf("received request %s (method=%s) from %s: %s", req.MessageID, req.Method, req.Source, payload.Text)
 
-		if env.Type != sdk.TypeRequest {
-			log.Printf("unexpected message type %q (expected %q) — skipping", env.Type, sdk.TypeRequest)
-			continue
-		}
-
-		payload, err := parsePayload(env.Payload)
-		if err != nil {
-			log.Printf("could not parse payload for message %s: %v", env.MessageID, err)
-			continue
-		}
-		log.Printf("received request %s (method=%s) from %s: %s", env.MessageID, env.Method, env.Source, payload.Text)
-
-		// Build the response envelope. Correlation rules (mirroring the server):
-		// ParentID/TraceID come from the request, Source/Destination are swapped,
-		// Method is preserved, MessageID/Timestamp are fresh.
-		responsePayload := EchoPayload{Text: fmt.Sprintf("echoed by %s: %s", *serviceID, payload.Text)}
-		response := &sdk.MessageEnvelope{
-			MessageID:   newID("msg"),
-			ParentID:    env.MessageID,
-			TraceID:     env.TraceID,
-			Source:      *serviceID,
-			Destination: env.Source,
-			Method:      env.Method,
-			Type:        sdk.TypeResponse,
-			Timestamp:   time.Now().Unix(),
-			Payload:     sdk.RawMessage(marshalPayload(responsePayload)),
-		}
-
-		if _, err := client.DeliverResponse(ctx, response); err != nil {
-			// 404 unknown_pending is the expected race when the requester has
-			// already given up — log it, keep listening.
-			log.Printf("could not deliver response for %s: %v", env.MessageID, err)
-			continue
-		}
-		log.Printf("delivered response for %s (to %s)", env.MessageID, env.Source)
+		response := EchoPayload{Text: fmt.Sprintf("echoed by %s: %s", serviceID, payload.Text)}
+		log.Printf("responding to %s (to %s)", req.MessageID, req.Source)
+		return sdk.RawMessage(marshalPayload(response)), nil
 	}
 }

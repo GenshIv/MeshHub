@@ -19,20 +19,23 @@ func registerAndHeartbeat(t *testing.T, reg *registry.RegistryImpl, serviceID, i
 	reg.UpdateHeartbeat(serviceID, instanceID, time.Now())
 }
 
-// TestStage632_A_SendRequestDetectsDeregistrationBeforeAcquisition
-// Verifies that SendRequest detects when an instance is deregistered before queue acquisition.
-func TestStage632_A_SendRequestDetectsDeregistrationBeforeAcquisition(t *testing.T) {
+// TestStage632_A_SendRequestRoutesToSurvivingInstance verifies that after one
+// instance of a service deregisters, requests route to the surviving instance:
+// the push lands on its registered address and the business response comes
+// back inline.
+func TestStage632_A_SendRequestRoutesToSurvivingInstance(t *testing.T) {
 	msg, reg := newTestMessaging()
 
-	// Register two instances of the same service
+	// Two instances of the same service; only inst-2 stays registered, and it
+	// runs a live echo responder.
+	liveURL := newEchoResponder(t)
 	registerAndHeartbeat(t, reg, "svc-a", "inst-1", "localhost:8080")
-	registerAndHeartbeat(t, reg, "svc-a", "inst-2", "localhost:8081")
+	registerAndHeartbeat(t, reg, "svc-a", "inst-2", liveURL)
 
 	// Deregister one instance (inst-1)
 	reg.Deregister("svc-a", "inst-1", 0)
 	msg.HandleInstanceDeregistered("svc-a", "inst-1", 0)
 
-	// Send request — should route to inst-2 (the remaining instance), not fail
 	req := &MessageEnvelope{
 		MessageID:   "msg-1",
 		Source:      "client",
@@ -41,57 +44,39 @@ func TestStage632_A_SendRequestDetectsDeregistrationBeforeAcquisition(t *testing
 		Type:        "request",
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// Send in background (will block waiting for response)
-	done := make(chan error, 1)
-	go func() {
-		_, err := msg.SendRequest(ctx, req)
-		if err != nil && err != ErrTimeout && err != ErrCancelled {
-			done <- err
-		}
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-
-	// Verify the request was handed off to inst-2 (the surviving instance),
-	// not the deregistered inst-1: the request path delivers directly to the
-	// destination's poll slot, so poll inst-2's current generation.
-	pollMsg, err := msg.PollDirectWithGeneration(context.Background(), "svc-a", "inst-2", 1, 200*time.Millisecond)
-	if err != nil || pollMsg == nil || pollMsg.MessageID != "msg-1" {
-		t.Errorf("expected msg-1 delivered to inst-2, got err=%v msg=%v", err, pollMsg)
+	resp, err := msg.SendRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SendRequest to surviving instance failed: %v", err)
+	}
+	if resp == nil || resp.Payload == nil {
+		t.Fatalf("expected inline response from surviving instance, got %v", resp)
 	}
 
 	// The deregistered instance has no live registration: its generation is
-	// gone, so nothing can be delivered to it.
+	// gone, so nothing can be routed to it.
 	if g := msg.GetGeneration("svc-a", "inst-1"); g != 0 {
 		t.Errorf("expected generation 0 for deregistered inst-1, got %d", g)
 	}
-
-	cancel()
-	select {
-	case err := <-done:
-		t.Errorf("SendRequest failed unexpectedly: %v", err)
-	default:
-	}
 }
 
-// TestStage632_B_SendRequestDetectsReplacementDuringAcquisition
-// Verifies that SendRequest detects when an instance is replaced (deregistered + re-registered)
-// between validation and queue acquisition.
-func TestStage632_B_SendRequestDetectsReplacementDuringAcquisition(t *testing.T) {
+// TestStage632_B_SendRequestRoutesToReplacementRegistration verifies that when
+// an instance is replaced (deregister + re-register), requests route to the
+// new registration: the push lands on the current address and answers inline.
+func TestStage632_B_SendRequestRoutesToReplacementRegistration(t *testing.T) {
 	msg, reg := newTestMessaging()
 
-	// Register instance at generation 1
+	// Register instance at generation 1 with an address that cannot answer.
 	registerAndHeartbeat(t, reg, "svc-a", "inst-1", "localhost:8080")
 
-	// Deregister and re-register (new generation 2)
+	// Deregister and re-register (new generation 2) with a live address.
 	reg.Deregister("svc-a", "inst-1", 0)
 	msg.HandleInstanceDeregistered("svc-a", "inst-1", 0)
-	registerAndHeartbeat(t, reg, "svc-a", "inst-1", "localhost:8081")
+	liveURL := newEchoResponder(t)
+	registerAndHeartbeat(t, reg, "svc-a", "inst-1", liveURL)
 
-	// Send request — should route to new generation (2), not old generation (1)
 	req := &MessageEnvelope{
 		MessageID:   "msg-1",
 		Source:      "client",
@@ -100,40 +85,20 @@ func TestStage632_B_SendRequestDetectsReplacementDuringAcquisition(t *testing.T)
 		Type:        "request",
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// Send request in background (will block waiting for response)
-	done := make(chan error, 1)
-	go func() {
-		_, err := msg.SendRequest(ctx, req)
-		if err != nil && err != ErrTimeout && err != ErrCancelled {
-			done <- err
-		}
-	}()
-
-	// Wait for request to be enqueued
-	time.Sleep(100 * time.Millisecond)
-
-	// Poll from new generation (2) — should receive the message
-	pollMsg, err := msg.PollDirectWithGeneration(context.Background(), "svc-a", "inst-1", 2, 100*time.Millisecond)
-	if err != nil || pollMsg == nil {
-		t.Errorf("expected message to be delivered to new generation (2), got err=%v, msg=%v", err, pollMsg)
-	} else if pollMsg.MessageID != "msg-1" {
-		t.Errorf("expected msg-1, got %s", pollMsg.MessageID)
+	resp, err := msg.SendRequest(ctx, req)
+	if err != nil {
+		t.Fatalf("SendRequest to replacement registration failed: %v", err)
+	}
+	if resp == nil || resp.Payload == nil {
+		t.Fatalf("expected inline response from replacement registration, got %v", resp)
 	}
 
-	// Verify no message was delivered to old generation's queue
-	oldQueue := msg.queues.GetQueue("svc-a", "inst-1", 1)
-	if oldQueue != nil && oldQueue.Len() > 0 {
-		t.Errorf("expected no messages in old generation queue, got %d", oldQueue.Len())
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		t.Errorf("SendRequest failed unexpectedly: %v", err)
-	default:
+	// The request was pushed, not enqueued: no generation queue holds it.
+	if q := msg.queues.GetQueue("svc-a", "inst-1", 2); q != nil && q.Len() > 0 {
+		t.Errorf("expected no queued messages, got %d", q.Len())
 	}
 }
 

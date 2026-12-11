@@ -40,8 +40,6 @@ func routeLabelForPath(path string) string {
 	switch path {
 	case "/v1/messages/request":
 		return metrics.RouteMessagesRequest
-	case "/v1/messages/response":
-		return metrics.RouteMessagesResponse
 	case "/v1/messages/poll":
 		return metrics.RouteMessagesPoll
 	case "/v1/messages/publish":

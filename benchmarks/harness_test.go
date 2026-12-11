@@ -16,18 +16,31 @@
 // scenarios in observability_cost_test.go (which wire the logger and the
 // processor exactly as cmd/meshhub/main.go does).
 //
-// Server configuration is DefaultServerConfig() (WriteTimeout 30s, poll
-// default 30s, event-queue capacity 1000 — the request path never queues,
-// it hands off into a mailbox(1) per instance — memory budget 512 MB,
-// pending bound 10000, registry caps 1000 services / 100 instances per
-// service / 10000 total). Caller-side HTTP clients use a tuned transport (idle connections
+// Server configuration is DefaultServerConfig() (WriteTimeout 30s, event-poll
+// default 30s, event-queue capacity 1000 — the request path never queues:
+// each request is pushed synchronously to the destination instance's
+// registered address, bounded by the in-flight capacity array — memory budget
+// 512 MB, registry caps 1000 services / 100 instances per service / 10000
+// total). Caller-side HTTP clients use a tuned transport (idle connections
 // raised from the SDK default of 2 per host) so connection churn is a client
 // artifact, not a measured one; the server side is untouched.
+//
+// NOTE (2026-12-11): the request/response delivery model changed from pull
+// (mailbox(1) + long-poll handoff + DeliverResponse) to synchronous push.
+// Scenarios that measured the old model's per-destination backpressure
+// (destination_busy), orphan responses, or blocked-poll delivery latency were
+// removed with the mechanisms; capacity shedding is now the fixed CAS slot
+// array (capacity_exhausted), covered by unit tests rather than load
+// simulation. This suite was re-baselined for the push architecture —
+// canonical medians of 3 full-suite runs (21/21 PASS each) are in
+// docs/07-performance.md, which also keeps the mailbox/queue-era numbers as
+// historical baselines.
 package benchmarks
 
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -59,11 +72,10 @@ const benchEnvVar = "MESHBENCH"
 var benchPayload = sdk.RawMessage([]byte(`{"bench":true,"pad":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`))
 
 // benchIDSeq reserves globally unique MessageID ranges across every scenario.
-// The server keys pending requests by MessageID alone (PendingRegistry.Register
-// overwrites duplicates), so concurrently running caller loops — e.g. the
-// uneven-load test, where two loops both build worker-0 pools — would
-// otherwise emit identical IDs and silently clobber each other's correlation
-// entries. Each pool takes one atomic base reservation.
+// MessageIDs are informational under the push architecture (correlation
+// happens through the synchronous push call, not through any registry key),
+// but unique IDs keep logs and traces distinguishable when scenarios run
+// concurrently. Each pool takes one atomic base reservation.
 var benchIDSeq atomic.Int64
 
 func requireBenchEnv(t *testing.T) {
@@ -100,6 +112,12 @@ type harnessOpts struct {
 	WithProcessor bool
 	// WriteTimeout overrides the server write timeout when > 0.
 	WriteTimeout time.Duration
+	// CoreOpts are forwarded to core.NewCore (request-path knobs, push
+	// client injection). The zero value gives production defaults.
+	CoreOpts []core.CoreOption
+	// TLS, when non-nil, serves the hub's handler chain on a TLS listener
+	// instead of plain HTTP. The harness URL becomes https://.
+	TLS *tls.Config
 }
 
 type harness struct {
@@ -134,7 +152,7 @@ func startHarness(t *testing.T, opts harnessOpts) *harness {
 		cfg.Processor = processor
 	}
 
-	coreInstance := core.NewCore()
+	coreInstance := core.NewCore(opts.CoreOpts...)
 	startCtx, startCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer startCancel()
 	if err := coreInstance.Start(startCtx); err != nil {
@@ -143,20 +161,35 @@ func startHarness(t *testing.T, opts harnessOpts) *harness {
 
 	srv := httptransport.NewServer(coreInstance, cfg, logger)
 	startErr := make(chan error, 1)
-	go func() { startErr <- srv.Start() }()
+	scheme := "http"
+	var tlsSrv *http.Server
+	if opts.TLS != nil {
+		ln, err := net.Listen("tcp", cfg.Address)
+		if err != nil {
+			t.Fatalf("tls listen: %v", err)
+		}
+		tlsSrv = &http.Server{Handler: srv.Handler(), TLSConfig: opts.TLS, ReadHeaderTimeout: 5 * time.Second}
+		go func() { startErr <- tlsSrv.ServeTLS(ln, "", "") }()
+		scheme = "https"
+	} else {
+		go func() { startErr <- srv.Start() }()
+	}
 
 	h := &harness{
-		url:       "http://" + cfg.Address,
+		url:       scheme + "://" + cfg.Address,
 		core:      coreInstance,
 		server:    srv,
 		processor: processor,
 	}
-	waitReady(t, h.url)
+	waitReady(t, h.url, opts.TLS)
 
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = srv.Stop(stopCtx)
+		if tlsSrv != nil {
+			_ = tlsSrv.Shutdown(stopCtx)
+		}
+		_ = srv.Stop(stopCtx) // nil-safe: no-op when Start was never called
 		_ = coreInstance.Stop(stopCtx)
 		select {
 		case err := <-startErr:
@@ -170,11 +203,15 @@ func startHarness(t *testing.T, opts harnessOpts) *harness {
 }
 
 // waitReady polls /health/ready until the server answers or the deadline
-// passes.
-func waitReady(t *testing.T, baseURL string) {
+// passes. tlsCfg, when non-nil, marks the endpoint as self-signed TLS (the
+// probe trusts any certificate — scenario plumbing, not a security choice).
+func waitReady(t *testing.T, baseURL string, tlsCfg *tls.Config) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	client := &http.Client{Timeout: 2 * time.Second}
+	if tlsCfg != nil {
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	}
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(baseURL + "/health/ready")
 		if err == nil {
@@ -196,10 +233,22 @@ func waitReady(t *testing.T, baseURL string) {
 // concurrency levels; raising the pool isolates server behavior.
 func newClient(t *testing.T, baseURL string) *sdk.Client {
 	t.Helper()
+	return newClientTransport(t, baseURL, nil)
+}
+
+// newClientTransport is newClient with an optional TLS trust override: a
+// non-nil tlsCfg makes the client accept the scenarios' self-signed loopback
+// certificates, so TLS measurements cover crypto cost, not certificate
+// plumbing.
+func newClientTransport(t *testing.T, baseURL string, tlsCfg *tls.Config) *sdk.Client {
+	t.Helper()
 	transport := &http.Transport{
 		MaxIdleConns:        4096,
 		MaxIdleConnsPerHost: 1024,
 		IdleConnTimeout:     2 * time.Minute,
+	}
+	if tlsCfg != nil {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	c, err := sdk.NewClient(baseURL, sdk.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
@@ -208,10 +257,13 @@ func newClient(t *testing.T, baseURL string) *sdk.Client {
 	return c
 }
 
-// registerHealthy registers an instance, sends the immediate heartbeat (the
+// registerInstance registers an instance, sends the immediate heartbeat (the
 // router only selects StateHealthy instances), and keeps the instance healthy
-// with periodic heartbeats until the test ends.
-func registerHealthy(t *testing.T, c *sdk.Client, serviceID, instanceID string, methods ...string) int64 {
+// with periodic heartbeats until the test ends. It returns the
+// server-assigned generation. address is the push target advertised to the
+// hub — the base URL the hub POSTs routed requests to; pass "" for instances
+// that receive no request traffic (publishers, event-only subscribers).
+func registerInstance(t *testing.T, c *sdk.Client, serviceID, instanceID, address string, methods []string) int64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -220,7 +272,7 @@ func registerHealthy(t *testing.T, c *sdk.Client, serviceID, instanceID string, 
 		InstanceID: instanceID,
 		Name:       serviceID,
 		Version:    "bench",
-		Address:    "bench://localhost",
+		Address:    address,
 		Methods:    methods,
 	})
 	if err != nil {
@@ -254,178 +306,192 @@ func registerHealthy(t *testing.T, c *sdk.Client, serviceID, instanceID string, 
 	return generation
 }
 
+// registerHealthy registers an instance that receives no pushed request
+// traffic (publishers, event-only subscribers, routing-failure probes).
+func registerHealthy(t *testing.T, c *sdk.Client, serviceID, instanceID string, methods ...string) int64 {
+	t.Helper()
+	return registerInstance(t, c, serviceID, instanceID, "", methods)
+}
+
 // ---------------------------------------------------------------------------
-// Responder: the receiver side of a real request/response exchange. It runs
-// the documented SDK poll loop, echoes every delivered request back as a
-// response envelope, and counts outcomes.
+// Responder: the receiver side of a real request/response exchange. Under
+// the push architecture the hub delivers each request to the instance's
+// registered address over one synchronous HTTP call, so the responder is an
+// SDK push server (sdk.PushHandler) on a loopback port: it processes the
+// request and the business response IS that call's HTTP response. It counts
+// processed requests and handler errors.
 // ---------------------------------------------------------------------------
 
 type responderOpts struct {
 	ServiceID  string
 	InstanceID string
-	// Window is the SDK poll window passed to every Poll call. It must be
-	// explicit: the scenario semantics depend on it (see the long-poll
-	// latency scenario for why).
-	Window time.Duration
-	// AutoStart, when false, delays the poll loop until Start() is called
-	// (used to let handed-off requests wait in the mailbox and observe
-	// delivery/orphan behavior).
-	AutoStart bool
-	// EnqueueMark, when non-nil, is stamped by the test just before it sends
-	// a request; the responder records receipt lag against it (single
-	// in-flight probe scenarios).
-	EnqueueMark *atomic.Int64
+	// Methods advertised for routing (default ["echo"]).
+	Methods []string
+	// Handler, when non-nil, processes each pushed request and returns the
+	// response payload. When nil, the request payload is echoed back
+	// verbatim (byte-for-byte — the closed loop verifies the echo).
+	Handler func(*sdk.IncomingRequest) (sdk.RawMessage, error)
+	// TLS, when non-nil, serves the push endpoint over TLS and advertises
+	// the registered address as https://.
+	TLS *tls.Config
 }
 
 type responder struct {
 	serviceID  string
 	instanceID string
+	// address is the push target advertised to the hub.
+	address    string
+	generation int64
 
-	delivered    atomic.Int64
-	orphans      atomic.Int64 // responses that came back 404 unknown_pending
-	pollTimeouts atomic.Int64 // polls that returned 408 (normal idle outcome)
-	errors       atomic.Int64 // any other poll/delivery failure
-	lastPollNs   atomic.Int64 // duration of the most recent poll, nanoseconds
-	receiptLagNs atomic.Int64 // lag of the most recent receipt against EnqueueMark
-	stopOnce     sync.Once
-	startOnce    sync.Once
-	stopCh       chan struct{}
-	startCh      chan struct{}
-	doneCh       chan struct{}
-	// pollBaseCtx bounds every in-flight Poll. Stop cancels it: a poller
-	// parked server-side waits out the full window (up to 25 s) for a message
-	// that will never come, and without the cancel, test cleanup blocks for
-	// the window duration per responder.
-	pollBaseCtx    context.Context
-	pollBaseCancel context.CancelFunc
+	delivered atomic.Int64 // requests processed (handler invoked)
+	errors    atomic.Int64 // handler failures
+
+	srv      *http.Server
+	stopOnce sync.Once
+	doneCh   chan struct{}
 }
 
+// startResponder boots a push server on a fresh loopback port, registers the
+// instance with that address (so the hub routes requests to it), keeps it
+// healthy, and returns the responder. Cleanup stops the server at test end.
 func startResponder(t *testing.T, c *sdk.Client, o responderOpts) *responder {
 	t.Helper()
-	if o.Window <= 0 {
-		t.Fatalf("responder window must be explicit")
+	methods := o.Methods
+	if len(methods) == 0 {
+		methods = []string{"echo"}
+	}
+	appHandler := o.Handler
+	if appHandler == nil {
+		appHandler = func(req *sdk.IncomingRequest) (sdk.RawMessage, error) {
+			return req.Payload, nil // echo
+		}
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("responder listen: %v", err)
+	}
+	scheme := "http"
+	if o.TLS != nil {
+		scheme = "https"
 	}
 	r := &responder{
 		serviceID:  o.ServiceID,
 		instanceID: o.InstanceID,
-		stopCh:     make(chan struct{}),
-		startCh:    make(chan struct{}),
+		address:    scheme + "://" + l.Addr().String(),
 		doneCh:     make(chan struct{}),
 	}
-	r.pollBaseCtx, r.pollBaseCancel = context.WithCancel(context.Background())
-	go r.run(c, o)
-	if o.AutoStart {
-		r.Start()
-	}
+
+	push := sdk.PushHandler(o.ServiceID, func(ctx context.Context, req *sdk.IncomingRequest) (sdk.RawMessage, error) {
+		r.delivered.Add(1)
+		payload, err := appHandler(req)
+		if err != nil {
+			r.errors.Add(1)
+			return nil, err
+		}
+		return payload, nil
+	})
+	mux := http.NewServeMux()
+	mux.Handle(sdk.PushPath, push)
+	r.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, TLSConfig: o.TLS}
+	go func() {
+		var err error
+		if o.TLS != nil {
+			err = r.srv.ServeTLS(l, "", "")
+		} else {
+			err = r.srv.Serve(l)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Logf("responder %s/%s server: %v", o.ServiceID, o.InstanceID, err)
+		}
+		close(r.doneCh)
+	}()
+
+	// Register with the push address so the hub can deliver requests here.
+	r.generation = registerInstance(t, c, o.ServiceID, o.InstanceID, r.address, methods)
 	t.Cleanup(r.Stop)
 	return r
 }
 
-// Start releases a responder created with AutoStart=false. It is idempotent;
-// combining AutoStart=true with an explicit Start() call is safe.
-func (r *responder) Start() {
-	r.startOnce.Do(func() { close(r.startCh) })
-}
-
-// Stop halts the poll loop and waits for it to exit. It cancels the
-// in-flight poll so a responder parked server-side for the full window is
-// released immediately instead of blocking cleanup for the window duration.
+// Stop shuts the push server down and waits for it to exit.
 func (r *responder) Stop() {
 	r.stopOnce.Do(func() {
-		close(r.stopCh)
-		r.pollBaseCancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = r.srv.Shutdown(ctx)
 	})
 	select {
 	case <-r.doneCh:
-	case <-time.After(15 * time.Second):
+	case <-time.After(10 * time.Second):
 	}
 }
 
-func (r *responder) run(c *sdk.Client, o responderOpts) {
-	select {
-	case <-r.startCh:
-	case <-r.stopCh:
-		return
-	}
-	defer close(r.doneCh)
+// ---------------------------------------------------------------------------
+// Event consumer: the pub/sub receive side. Events still flow through the
+// per-instance queue and are consumed by long polling (the request path no
+// longer polls). The consumer drains a topic's events and counts them.
+// ---------------------------------------------------------------------------
 
-	// Pre-built response envelope: allocated once, per-delivery work is field
-	// copies only. MessageID is a static constant — the hub correlates
-	// responses by ParentID alone (internal/messaging/impl.go DeliverResponse)
-	// and the SDK only requires message_id to be non-empty; the Timestamp is
-	// fixed at construction for the same reason (the hub does not validate
-	// response timestamps, the SDK only requires non-zero).
-	respEnv := &sdk.MessageEnvelope{
-		MessageID: "mhbench-resp",
-		Source:    r.serviceID,
-		Type:      sdk.TypeResponse,
-		Timestamp: time.Now().Unix(),
-	}
+type eventConsumer struct {
+	delivered atomic.Int64
+	errors    atomic.Int64
 
-	for {
-		select {
-		case <-r.stopCh:
-			return
-		default:
-		}
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	doneCh   chan struct{}
+	cancel   context.CancelFunc
+}
 
-		// No client-side deadlines: the poll runs on the stop-cancelable base
-		// context; the server bounds the long-poll window itself (and answers
-		// 408 when it expires). Stop cancels the base context, releasing any
-		// parked poll immediately.
-		pollStart := time.Now()
-		env, err := c.Poll(r.pollBaseCtx, r.serviceID, r.instanceID, o.Window)
-		r.lastPollNs.Store(time.Since(pollStart).Nanoseconds())
-
-		if err != nil {
-			// Stop cancels the base context: the in-flight Poll aborts with
-			// an error — exit quietly instead of counting it.
+// startEventConsumer runs a poll loop for the instance's event queue until
+// Stop is called (or the test ends). window is the long-poll window; a 408
+// idle answer is normal and not counted as an error.
+func startEventConsumer(t *testing.T, c *sdk.Client, serviceID, instanceID string, window time.Duration) *eventConsumer {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	ec := &eventConsumer{stopCh: make(chan struct{}), doneCh: make(chan struct{}), cancel: cancel}
+	go func() {
+		defer close(ec.doneCh)
+		for {
 			select {
-			case <-r.stopCh:
+			case <-ec.stopCh:
 				return
 			default:
 			}
-			var apiErr *sdk.APIError
-			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusRequestTimeout {
-				// 408 is the documented normal idle outcome.
-				r.pollTimeouts.Add(1)
+			_, err := c.Poll(ctx, serviceID, instanceID, window)
+			if err != nil {
+				select {
+				case <-ec.stopCh:
+					return
+				default:
+				}
+				var apiErr *sdk.APIError
+				if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusRequestTimeout {
+					continue // idle window — normal
+				}
+				ec.errors.Add(1)
+				select {
+				case <-ec.stopCh:
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
 				continue
 			}
-			r.errors.Add(1)
-			select {
-			case <-r.stopCh:
-				return
-			case <-time.After(50 * time.Millisecond):
-			}
-			continue
+			ec.delivered.Add(1)
 		}
+	}()
+	t.Cleanup(ec.Stop)
+	return ec
+}
 
-		r.delivered.Add(1)
-		if o.EnqueueMark != nil {
-			if mark := o.EnqueueMark.Load(); mark > 0 {
-				r.receiptLagNs.Store(time.Now().UnixNano() - mark)
-			}
-		}
-
-		// ParentID is the hub's pending key — the one field a response must
-		// carry per delivery. Everything else is a zero-allocation field copy
-		// from the delivered request; no concatenation, no clock reads.
-		respEnv.ParentID = env.MessageID
-		respEnv.TraceID = env.TraceID
-		respEnv.Destination = env.Source
-		respEnv.Method = env.Method
-		respEnv.Payload = env.Payload
-		_, derr := c.DeliverResponse(r.pollBaseCtx, respEnv)
-		if derr != nil {
-			var apiErr *sdk.APIError
-			if errors.As(derr, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-				// The matching pending request is gone (caller timed out or
-				// cancelled): the response is an orphan.
-				r.orphans.Add(1)
-				continue
-			}
-			r.errors.Add(1)
-		}
+// Stop halts the poll loop, cancelling any in-flight poll, and waits for exit.
+func (ec *eventConsumer) Stop() {
+	ec.stopOnce.Do(func() {
+		close(ec.stopCh)
+		ec.cancel()
+	})
+	select {
+	case <-ec.doneCh:
+	case <-time.After(15 * time.Second):
 	}
 }
 
@@ -498,9 +564,9 @@ func runClosedLoop(t *testing.T, c *sdk.Client, o loopOpts) []callOutcome {
 	// integer formatting, no clock reads beyond the run-window check — it
 	// only picks the next envelope from the pool and sends it. Pool cycling
 	// is safe: each worker is strictly sequential (one in-flight request),
-	// the hub removes the pending entry when a request completes or fails,
-	// and MessageID bases are reserved atomically so concurrently running
-	// loops never collide.
+	// the hub holds no per-request state across a push (the exchange lives
+	// and dies within the synchronous call), and MessageID bases are reserved
+	// atomically so concurrently running loops never collide.
 	const poolSize = 64
 	runTS := time.Now().Unix()
 	pools := make([][]*sdk.MessageEnvelope, o.Workers)
@@ -540,8 +606,9 @@ func runClosedLoop(t *testing.T, c *sdk.Client, o loopOpts) []callOutcome {
 
 			// Plain context, no deadlines: CallTimeout is set only by the
 			// fault-injection scenarios that measure caller abandonment
-			// (the hub has no server-side pending reaper, so without a
-			// client deadline an abandoned request would block forever).
+			// (an abandoned push is cancelled through the sender's context;
+			// without a client deadline the call would otherwise run to the
+			// hub's delivery-timeout backstop).
 			ctx := context.Background()
 			if o.CallTimeout > 0 {
 				var cancel context.CancelFunc
@@ -648,32 +715,19 @@ func logMerged(t *testing.T, label string, m mergedStats, elapsed time.Duration)
 }
 
 // assertCleanRun enforces the correctness contract of a measured run: zero
-// payload mismatches and zero non-busy errors. Sporadic destination_busy is
-// tolerated up to maxBusyRate of completed requests and logged with its exact
-// rate: at 4x provisioning a sustained closed loop still measures 0.0001-0.023%
-// busy (RR drift — completion order diverges from handoff order — plus
-// scheduler latency on a loaded machine), so a strict zero-error assertion is
-// not robust over multi-hundred-thousand-request runs. The guard catches
-// provisioning regressions (1x provisioning measures 0.2-9% busy) and real
-// faults, not ordinary drift variance.
-func assertCleanRun(t *testing.T, label string, m mergedStats, maxBusyRate float64) {
+// payload mismatches and zero errors. Under the push architecture there is no
+// per-destination backpressure (no mailbox(1)): every request is either
+// pushed and answered or fails with a typed transport/routing error. The only
+// load-shedding signal is capacity_exhausted (503) from the in-flight CAS
+// slot array, and benchmark workloads run far below the 65536-slot capacity,
+// so a clean run is strictly zero-error.
+func assertCleanRun(t *testing.T, label string, m mergedStats) {
 	t.Helper()
 	if m.mismatch != 0 {
 		t.Errorf("%s: payload echo mismatches: %d", label, m.mismatch)
 	}
-	busy := m.errCodes["503:destination_busy"]
 	for code, n := range m.errCodes {
-		if code != "503:destination_busy" {
-			t.Errorf("%s: unexpected error %s: %d", label, code, n)
-		}
-	}
-	if busy > 0 {
-		rate := float64(busy) / float64(max(m.completed, 1))
-		t.Logf("BENCH|%s|busy_rejected=%d|busy_rate=%.4f%%", label, busy, 100*rate)
-		if rate > maxBusyRate {
-			t.Errorf("%s: destination_busy rate %.4f%% exceeds %.2f%% (provisioning regression?)",
-				label, 100*rate, 100*maxBusyRate)
-		}
+		t.Errorf("%s: unexpected error %s: %d", label, code, n)
 	}
 }
 

@@ -102,11 +102,4 @@ type Registry interface {
 	// Heartbeat atomically validates the registration identity and updates the
 	// heartbeat timestamp under the Registry lock. Stale heartbeats are rejected.
 	Heartbeat(serviceID, instanceID string, generation uint64, at time.Time) error
-
-	// ValidateAndDeliverResponse atomically validates that the given registration
-	// identity is still current and executes the provided response delivery function
-	// under the Registry lock. This eliminates the TOCTOU race between generation
-	// validation and PendingRequest completion. Returns true if delivery succeeded,
-	// false if the identity was stale or delivery failed.
-	ValidateAndDeliverResponse(serviceID, instanceID string, generation uint64, fn func() bool) bool
 }

@@ -507,61 +507,6 @@ func TestPublishVsSubscriberDeregistration(t *testing.T) {
 	}
 }
 
-// Test H — stale pending request cancellation
-func TestStalePendingRequestCancellation(t *testing.T) {
-	reg := registry.NewRegistry(30 * time.Second)
-	defer reg.Stop()
-
-	pr := NewPendingRegistry()
-
-	// Register A1 (generation 1)
-	err := reg.Register(registry.ServiceInfo{
-		ServiceID:  "svc-a",
-		InstanceID: "inst-1",
-	})
-	if err != nil {
-		t.Fatalf("failed to register A1: %v", err)
-	}
-
-	gen1 := reg.GetGeneration("svc-a", "inst-1")
-
-	// Create pending request for A1
-	pending := NewPendingRequest(&MessageEnvelope{MessageID: "msg-1"}, "svc-a", "inst-1", gen1)
-	pr.Register("msg-1", pending)
-
-	// Deregister A1 and register A2
-	err = reg.Deregister("svc-a", "inst-1", gen1)
-	if err != nil {
-		t.Fatalf("failed to deregister A1: %v", err)
-	}
-
-	err = reg.Register(registry.ServiceInfo{
-		ServiceID:  "svc-a",
-		InstanceID: "inst-1",
-	})
-	if err != nil {
-		t.Fatalf("failed to register A2: %v", err)
-	}
-
-	gen2 := reg.GetGeneration("svc-a", "inst-1")
-
-	// Create pending request for A2
-	pending2 := NewPendingRequest(&MessageEnvelope{MessageID: "msg-2"}, "svc-a", "inst-1", gen2)
-	pr.Register("msg-2", pending2)
-
-	// Cancel all pending requests for A1's generation
-	cancelled := pr.CancelByInstance("svc-a", "inst-1", gen1)
-	if cancelled != 1 {
-		t.Fatalf("expected 1 cancelled request, got %d", cancelled)
-	}
-
-	// Verify A2's pending request is still active
-	_, ok := pr.Get("msg-2")
-	if !ok {
-		t.Fatal("A2's pending request was incorrectly cancelled")
-	}
-}
-
 // Test I — stale heartbeat and unregister
 func TestStaleHeartbeatAndUnregister(t *testing.T) {
 	reg := registry.NewRegistry(30 * time.Second)

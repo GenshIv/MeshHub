@@ -43,8 +43,9 @@ type MessageEnvelope struct {
 	// HTTPMethod declares the HTTP verb the destination should treat this
 	// message as (e.g. "POST", "DELETE"). Optional: empty means standard
 	// behavior. Requests only — the server validates it against the standard
-	// HTTP verb list and transits it unchanged; responses and events must
-	// leave it empty. Distinct from Method, the application-level operation.
+	// HTTP verb list and transits it unchanged to the destination's push
+	// handler; events must leave it empty. Distinct from Method, the
+	// application-level operation.
 	HTTPMethod string     `json:"http_method,omitempty"`
 	Topic      string     `json:"topic,omitempty"`
 	Type       string     `json:"type"`
@@ -57,8 +58,10 @@ type MessageEnvelope struct {
 const (
 	// TypeRequest marks a request/response message. Method is required.
 	TypeRequest = "request"
-	// TypeResponse marks a response delivered to a waiting request.
-	// Method and ParentID are required.
+	// TypeResponse marks a business response envelope. PushHandler builds
+	// these and returns them inline as the HTTP response of the push call —
+	// there is no separate response leg on the wire. ParentID is set to the
+	// request's MessageID (informational correlation).
 	TypeResponse = "response"
 	// TypeEvent marks a pub/sub event. Topic is required; Method must be
 	// empty.
@@ -67,9 +70,12 @@ const (
 
 // RegisterRequest is the payload for service registration.
 type RegisterRequest struct {
-	ServiceID  string   `json:"service_id"`
-	Name       string   `json:"name,omitempty"`
-	Version    string   `json:"version,omitempty"`
+	ServiceID string `json:"service_id"`
+	Name      string `json:"name,omitempty"`
+	Version   string `json:"version,omitempty"`
+	// Address is the base URL (scheme + host[:port]) the MeshHub hub pushes
+	// requests to — <address> + sdk.PushPath. Required for any service that
+	// receives request traffic; the hub has no other way to reach it.
 	Address    string   `json:"address,omitempty"`
 	InstanceID string   `json:"instance_id"`
 	Methods    []string `json:"methods,omitempty"`

@@ -560,12 +560,6 @@ func TestClient_SendRequestBatch_LocalValidation(t *testing.T) {
 		t.Fatal("expected error for invalid envelope in batch")
 	}
 
-	// Duplicate message_id is rejected locally.
-	dup := withField(valid, "TraceID", "trace-2")
-	if _, err := client.SendRequestBatch(context.Background(), []*sdk.MessageEnvelope{valid, dup}); err == nil {
-		t.Fatal("expected error for duplicate message_id in batch")
-	}
-
 	if got := m.requests(); len(got) != 0 {
 		t.Fatalf("expected no wire requests; got %d", len(got))
 	}
@@ -609,70 +603,6 @@ func TestClient_SendRequestBatch_InvalidResponse(t *testing.T) {
 	}
 	if apiErr.Code != "invalid_response" {
 		t.Fatalf("expected invalid_response code, got %+v", apiErr)
-	}
-}
-
-func TestClient_DeliverResponse_Success(t *testing.T) {
-	m := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages/response" {
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"error":"not_found","message":"unknown route"}`))
-			return
-		}
-		w.Write([]byte(`{"status":"delivered"}`))
-	})
-	client := newTestClient(t, m)
-
-	resp, err := client.DeliverResponse(context.Background(), &sdk.MessageEnvelope{
-		MessageID:   "resp-1",
-		ParentID:    "req-1",
-		TraceID:     "trace-1",
-		Source:      "svc-b",
-		Destination: "svc-a",
-		Method:      "ping",
-		Type:        sdk.TypeResponse,
-		Timestamp:   1718000002,
-		Payload:     sdk.RawMessage(`{"pong":true}`),
-	})
-	if err != nil {
-		t.Fatalf("DeliverResponse: %v", err)
-	}
-	if resp.Status != "delivered" {
-		t.Fatalf("unexpected response %+v", resp)
-	}
-
-	got := m.requests()
-	body := string(got[0].Body)
-	for _, want := range []string{`"message_id":"resp-1"`, `"parent_id":"req-1"`, `"type":"response"`, `"source":"svc-b"`, `"destination":"svc-a"`} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("request body %s missing %s", body, want)
-		}
-	}
-}
-
-func TestClient_DeliverResponse_NotPending(t *testing.T) {
-	m := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error":"unknown_pending","message":"no pending request found for this response"}`))
-	})
-	client := newTestClient(t, m)
-
-	_, err := client.DeliverResponse(context.Background(), &sdk.MessageEnvelope{
-		MessageID:   "resp-1",
-		ParentID:    "req-missing",
-		TraceID:     "trace-1",
-		Source:      "svc-b",
-		Destination: "svc-a",
-		Method:      "ping",
-		Type:        sdk.TypeResponse,
-		Timestamp:   1718000002,
-	})
-	var apiErr *sdk.APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("expected *APIError, got %T: %v", err, err)
-	}
-	if apiErr.StatusCode != http.StatusNotFound || apiErr.Code != "unknown_pending" {
-		t.Fatalf("unexpected APIError %+v", apiErr)
 	}
 }
 

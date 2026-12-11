@@ -227,51 +227,6 @@ func TestContract_RegistrationIdempotent(t *testing.T) {
 	}
 }
 
-// TestContract_UnknownPending verifies the unknown_pending error code.
-func TestContract_UnknownPending(t *testing.T) {
-	ctx := context.Background()
-	coreInstance := core.NewCore()
-	if err := coreInstance.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer coreInstance.Stop(ctx)
-
-	server := newPubSubTestServer(t, coreInstance)
-	defer server.Close()
-
-	// Send response for non-existent request
-	body := `{
-		"message_id": "resp-unknown",
-		"parent_id": "msg-does-not-exist",
-		"trace_id": "trace-unknown",
-		"source": "svc-b",
-		"destination": "svc-a",
-		"type": "response",
-		"method": "test",
-		"timestamp": 1700000000,
-		"payload": {}
-	}`
-
-	req, _ := http.NewRequest("POST", server.URL+"/v1/messages/response", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 404 {
-		t.Errorf("expected status 404, got %d", resp.StatusCode)
-	}
-
-	// Empty body should result in invalid_json or read_error (both are valid)
-	respBody := readJSON(t, resp)
-	if !strings.Contains(respBody, `"error":"unknown_pending"`) {
-		t.Errorf("expected error code 'unknown_pending', got: %s", respBody)
-	}
-}
-
 // TestContract_UnsupportedMediaType verifies the unsupported_media_type error code.
 func TestContract_UnsupportedMediaType(t *testing.T) {
 	ctx := context.Background()

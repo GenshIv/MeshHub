@@ -1,7 +1,7 @@
 # MeshHub Example Applications
 
 Small, runnable Go programs that demonstrate how microservices communicate
-through MeshHub using the official Go SDK (`meshhub/sdk/go`, Stage 8.1).
+through MeshHub using the official Go SDK (`meshhub/sdk/go`).
 
 These are reference implementations, not a framework. Each program is a
 self-contained `package main` with concrete application types for its
@@ -57,7 +57,7 @@ processes it.
 ```
 examples/request-response/
 ├── requester/   # client: sends bounded number of requests
-└── responder/   # server: receives requests, delivers responses
+└── responder/   # server: push handler answers each request inside the push call
 ```
 
 **Run** (two terminals):
@@ -75,15 +75,18 @@ go run ./examples/request-response/requester/ \
 
 **Expected flow.**
 
-1. Both services `Register` (and heartbeat). Registration marks the
-   instance `registered`, not `healthy` — only a heartbeat flips it to
-   healthy, and only healthy instances can be routed to or polled.
-2. The responder polls its queue (`long-poll`, default 2s window).
-3. The requester sends `Type=request` envelopes (`Method=echo`) with a
+1. The responder runs an HTTP server with `sdk.PushHandler` mounted at
+   `sdk.PushPath`, `Register`s **with its push `Address`** (and heartbeats).
+   The requester `Register`s and heartbeats the same way. Registration
+   marks an instance `registered`, not `healthy` — only a heartbeat flips it
+   to healthy, and only healthy instances can be routed to.
+2. The requester sends `Type=request` envelopes (`Method=echo`) with a
    bounded per-request context.
-4. The responder parses the payload, builds the response (same
-   ParentID/TraceID, fresh MessageID), and `DeliverResponse`s to the
-   requester.
+3. The hub pushes each request to the responder's registered address; the
+   responder's handler parses the payload and answers **inside that same
+   call** (the SDK builds the response envelope: same ParentID/TraceID,
+   fresh MessageID).
+4. The response envelope comes back inline in the requester's POST body.
 5. The requester parses the response payload, reports the round-trip time,
    and exits with code 0 only if every request was delivered.
 
@@ -98,13 +101,16 @@ go run ./examples/request-response/requester/ \
 ```
 
 If the destination is unavailable or never answers, the requester reports
-the actual outcome (`failed (HTTP 500, code "internal_error")` or
-`timed out after ...`), prints `NOT delivered`, and exits with code 1 —
-without silently retrying or hiding the failure.
+the actual outcome (`failed (HTTP 502, code "delivery_failed")`,
+`failed (HTTP 504, code "delivery_timeout")`, or
+`timed out after ... (destination ... did not answer)`), prints
+`NOT delivered`, and exits with code 1 — without silently retrying or
+hiding the failure.
 
 **Flags.** `base-url`, `service-id`, `instance-id`, `credential`,
 `destination`, `method` (default `echo`), `text`, `count`,
-`request-timeout`, `interval` (requester); `poll-timeout` (responder).
+`request-timeout`, `interval` (requester); `address` (responder — the URL
+the hub pushes to, default `http://localhost:9092`).
 
 ## Example B — Pub/Sub
 
@@ -171,14 +177,15 @@ go run ./examples/pubsub/publisher/ \
 
 **Purpose.** Show request/response and pub/sub coexisting between the same
 two services without introducing a broker or workflow engine: a single
-worker handles both message types in one receive loop, and a client
-alternates between publishing an event and sending a task per round.
+worker serves requests through its push handler and events through an event
+poll loop, and a client alternates between publishing an event and sending
+a task per round.
 
 **Layout.**
 
 ```
 examples/combined/
-├── worker/   # long-lived; one loop handles Type=request AND Type=event
+├── worker/   # long-lived; push handler (requests) + event poll loop (events)
 └── client/   # bounded run; publishes an event + sends a task per round
 ```
 
@@ -197,16 +204,16 @@ go run ./examples/combined/client/ \
 
 **Expected flow.**
 
-1. Both services `Register` (and heartbeat); the worker also
-   `Subscribe`s to the topic.
+1. Both services `Register` (and heartbeat) — the worker registers **with
+   its push `Address`**; it also `Subscribe`s to the topic.
 2. Per round, the client (a) publishes an event to the topic and (b) sends
    a request with `Method=process-task` and waits for the response.
-3. The worker's single receive loop `Poll`s the queue and `switch`es on
-   `env.Type`:
-   - `Type=request` → parse the task, build the result, `DeliverResponse`.
-   - `Type=event` → parse the event and log it (with the explicit note
-     that receiving an event means it was delivered to the queue — **not**
-     that it was durably processed).
+3. The worker serves both paths independently:
+   - requests arrive as pushes (`sdk.PushHandler`) → parse the task, build
+     the result, answer inside the push call;
+   - the event loop `Poll`s the queue (events only) → parse the event and
+     log it (with the explicit note that receiving an event means it was
+     delivered to the queue — **not** that it was durably processed).
 4. Both sides deregister on shutdown.
 
 **Expected output (client).**
@@ -223,18 +230,21 @@ go run ./examples/combined/client/ \
 **Expected output (worker).**
 
 ```
+[worker] push server listening on :9093 at http://localhost:9093
+[worker] registered as worker/worker-1 (generation 1, address http://localhost:9093)
 [worker] subscribed to topic "events" (status=subscribed)
 [worker] event evt-... (topic=events source=client): task-submitted — task 1/2 submitted by client
 [worker] request req-... (method=process-task) from client: task=task-1
-[worker] delivered response for req-... (to client)
+[worker] responding to req-... (to client)
 ...
 [worker] unsubscribed from "events"
 [worker] deregistered
 ```
 
 **Flags.** `base-url`, `service-id`, `instance-id`, `topic`, `destination`,
-`credential`, `count`, `request-timeout` (client); `poll-timeout`
-(worker).
+`credential`, `count`, `request-timeout` (client); `poll-timeout` (event
+window, worker); `address` (worker — the URL the hub pushes to, default
+`http://localhost:9093`).
 
 ## Keys: configuration and graceful shutdown
 
@@ -281,9 +291,11 @@ go run ./examples/combined/client/ \
   cannot receive messages until it heartbeats. Long-lived programs send an
   immediate heartbeat and then a periodic one; short-lived programs send an
   immediate one and finish well inside the timeout window.
-- **`Poll` and routing require healthy instances.** If the destination
-  instance is not healthy (not started, stale, or draining), requests fail
-  with an HTTP 500 (`internal_error`) and are reported as not delivered.
+- **Routing requires healthy instances, pushes require addresses.** If the
+  destination has no healthy instance, requests fail with `503
+  no_healthy_instances` (or `404 not_found` when the method is unknown);
+  if a routed instance is unreachable or silent, they fail with `502
+  delivery_failed` / `504 delivery_timeout` — all reported as not delivered.
 - **Partial publication is reported, not retried.** A publish that returns
   `206 partially_published` (or a `publish_failed` result with
   failed > 0) is reported with the per-subscriber error details, not

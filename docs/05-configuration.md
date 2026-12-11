@@ -28,6 +28,8 @@ There are **no command-line flags**.
 | `startup_timeout` | duration | `10s` | — (file only) | Go duration string, > 0 |
 | `max_body_size_bytes` | int | `10485760` (10 MiB) | — (file only) | > 0 |
 | `max_batch_requests` | int | `100` | `MESHUB_BATCH_MAX_REQUESTS` | > 0; max envelopes in one batch request (JSON array body on `/v1/messages/request`) |
+| `max_inflight_requests` | int | `65536` | `MESHUB_MAX_INFLIGHT_REQUESTS` | > 0; size of the request path's in-flight capacity array — a full array rejects with `503 capacity_exhausted` |
+| `push_delivery_timeout` | duration | `30s` | — (file only) | Go duration string, > 0; backstop on how long a push waits for the destination's answer — expiry fails the exchange with `504 delivery_timeout` |
 | `auth_phase` | string | `observe` | `MESHUB_AUTH_PHASE` | `observe` / `protected` / `full` (case-insensitive) |
 | `log_level` | string | `info` | `MESHUB_LOG_LEVEL` | `debug` / `info` / `warn` / `error` (case-insensitive) |
 | `admin_secret` | string | `""` (admin disabled) | `MESHHUB_ADMIN_SECRET` | empty is valid and disables admin endpoints |
@@ -60,6 +62,8 @@ Notes:
   "startup_timeout": "10s",
   "max_body_size_bytes": 10485760,
   "max_batch_requests": 100,
+  "max_inflight_requests": 65536,
+  "push_delivery_timeout": "30s",
   "auth_phase": "protected",
   "log_level": "info",
   "admin_secret": "change-me",
@@ -103,11 +107,22 @@ MESHHUB_ADMIN_SECRET=... \
 
 ## Tuning guidance
 
-- **`write_timeout` bounds long-poll windows.** The effective poll window is
-  clamped to `write_timeout − write_timeout/6` (25 s at the default 30 s) so
-  the 408 response can always be written before the deadline. Raising
-  `write_timeout` raises the maximum useful poll window; lowering it lowers
-  both. See [Reliability](08-reliability.md#long-poll-semantics).
+- **`write_timeout` bounds request exchanges and event-poll windows.** A
+  request/response exchange happens inside one POST, so it cannot outlive
+  `write_timeout`. The effective event-poll window is clamped to
+  `write_timeout − write_timeout/6` (25 s at the default 30 s) so the 408
+  response can always be written before the deadline. Raising `write_timeout`
+  raises both ceilings; lowering it lowers both. See
+  [Reliability](08-reliability.md#long-poll-semantics-events-only).
+- **`max_inflight_requests`** sizes the request path's in-flight capacity
+  array (fixed CAS slots — the only structural backpressure). A full array
+  rejects with `503 capacity_exhausted`; the memory bound is roughly
+  capacity × max body size. Raising it only makes sense when measured
+  concurrent in-flight pushes approach it.
+- **`push_delivery_timeout`** is the backstop on a silent destination: a
+  push that gets no answer within the window fails the exchange with
+  `504 delivery_timeout`. The sender's own context deadline governs first;
+  set this above your destinations' legitimate worst-case work time.
 - **`max_body_size_bytes`** applies to the message endpoints **and** the
   five lifecycle endpoints (register/heartbeat/unregister/subscribe/
   unsubscribe) — all reject oversized bodies with `413`.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,20 +11,18 @@ import (
 )
 
 // TestTransport_FullCycle_SinglePair drives the complete documented exchange
-// over real HTTP: caller → POST /v1/messages/request → router → responder
-// queue → GET /v1/messages/poll → POST /v1/messages/response → waiting
-// caller. It establishes the correctness baseline (payload echoed byte-for-
-// byte, zero mismatches) and the single-pair latency distribution.
+// over real HTTP: caller → POST /v1/messages/request → router → synchronous
+// push to the responder's registered address (SDK push server) → business
+// response returned as the push call's HTTP response → waiting caller. It
+// establishes the correctness baseline (payload echoed byte-for-byte, zero
+// mismatches) and the single-pair latency distribution.
 func TestTransport_FullCycle_SinglePair(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
-	registerHealthy(t, c, "svc-bench-fc-resp", "inst-0", "echo")
 	r := startResponder(t, c, responderOpts{
 		ServiceID:  "svc-bench-fc-resp",
 		InstanceID: "inst-0",
-		Window:     10 * time.Millisecond,
-		AutoStart:  true,
 	})
 
 	out := runClosedLoop(t, c, loopOpts{
@@ -49,46 +46,31 @@ func TestTransport_FullCycle_SinglePair(t *testing.T) {
 	if got := r.delivered.Load(); got != int64(m.ok) {
 		t.Errorf("responder delivered %d, caller completed %d", got, m.ok)
 	}
-	t.Logf("BENCH|fullcycle_single_pair|responder_poll_timeouts=%d|responder_orphans=%d",
-		r.pollTimeouts.Load(), r.orphans.Load())
 }
 
 // TestTransport_Throughput_ConcurrencySweep measures closed-loop throughput
-// and latency percentiles as the number of concurrent callers grows, at the
-// minimum viable provisioning: W callers paired with W responder instances.
+// and latency percentiles as the number of concurrent callers grows, pairing
+// W callers with W responder instances.
 //
-// Under the direct-handoff request path (mailbox(1): a destination instance
-// sustains at most one outstanding request in its mailbox plus one in the
-// responder's processing), a single instance is a serial one-thread pipe —
-// concurrency beyond that is rejected destination_busy, not buffered. This
-// sweep pairs each caller count W with W responder instances and documents
-// both sides of that trade-off: the parallel scaling curve, and the
-// backpressure cost of 1x provisioning. A sustained closed loop at 1x is not
-// perfectly collision-free — completion order diverges from handoff order, so
-// round-robin occasionally lands a re-sent request on an instance whose
-// mailbox has not been drained yet (measured busy share: 0.18% at W=16, 3.6%
-// at W=32, rising to 8.0% at W=64; 4x over-provisioning measures zero — see
-// TestTransport_MultiInstance_Routing). Rejections are fast (microseconds,
-// nothing buffered), so ok_rps stays high; the busy share is logged alongside.
-// Payload correctness is asserted strictly (zero mismatches, zero non-busy
-// errors).
+// Under the push model each exchange is one synchronous HTTP call from the
+// hub to the destination instance's push server: a single instance accepts
+// concurrent exchanges (net/http serves each push in its own goroutine), so
+// there is no per-destination backpressure and no provisioning cliff — the
+// 1x pairing is kept for comparability with the historical logs, and the run
+// is strictly zero-error. Payload correctness is asserted strictly (zero
+// mismatches, zero errors).
 func TestTransport_Throughput_ConcurrencySweep(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
 	for _, workers := range []int{1, 2, 4, 8, 16, 32, 64} {
 		t.Run(fmt.Sprintf("C%d", workers), func(t *testing.T) {
-			// W dedicated responder instances for W callers (one instance per
-			// concurrent caller → round-robin never collides on a mailbox).
 			serviceID := fmt.Sprintf("svc-bench-ts-%d", workers)
 			for i := 0; i < workers; i++ {
 				instanceID := fmt.Sprintf("inst-%02d", i)
-				registerHealthy(t, c, serviceID, instanceID, "echo")
 				startResponder(t, c, responderOpts{
 					ServiceID:  serviceID,
 					InstanceID: instanceID,
-					Window:     25 * time.Millisecond,
-					AutoStart:  true,
 				})
 			}
 
@@ -110,37 +92,20 @@ func TestTransport_Throughput_ConcurrencySweep(t *testing.T) {
 			m := mergeOutcomes(out)
 			logMerged(t, label, m, elapsed)
 			logMemDelta(t, label, cpuBefore, cpuSeconds(), memBefore, readMem(), elapsed)
-			if m.mismatch != 0 {
-				t.Errorf("payload echo mismatches: %d", m.mismatch)
-			}
-			// destination_busy at 1x provisioning is the measured backpressure
-			// cost documented above, not a failure; any other error code is.
-			for code, n := range m.errCodes {
-				if code != "503:destination_busy" {
-					t.Errorf("unexpected error %s: %d", code, n)
-				}
-			}
-			if busy := m.errCodes["503:destination_busy"]; busy > 0 {
-				t.Logf("BENCH|%s|busy_rejected=%d|busy_rate=%.3f%%",
-					label, busy, 100*float64(busy)/float64(max(m.completed, 1)))
-			}
+			assertCleanRun(t, label, m)
 		})
 	}
 }
 
 // TestTransport_MultiInstance_Routing runs a fixed 16-caller closed loop
-// against responder services of 16, 32 and 64 instances. Under the direct-
-// handoff request path (mailbox(1): each instance sustains ~one outstanding
-// request), the instance count relative to the caller count is the
-// provisioning knob, and this sweep measures it: at 1x (16 instances)
-// completion-order drift produces a small destination_busy share (measured
-// 0.2-0.5% across runs), at 2x it nearly vanishes (~0.005%), and at 4x (64
-// instances) it is ~0 (1 rejection in 210k). It reports two things: aggregate throughput is
-// caller-bound (it plateaus once instances >= callers, because the 16
-// concurrent callers — not the instance count — cap the exchange rate), and
-// round-robin spreads delivery evenly across instances, including
-// over-provisioned ones (fairness max/min ≈ 1 even at 64 instances for 16
-// callers).
+// against responder services of 16, 32 and 64 instances. It reports two
+// things: aggregate throughput is caller-bound (it plateaus once instances >=
+// callers, because the 16 concurrent callers — not the instance count — cap
+// the exchange rate), and round-robin spreads delivery evenly across
+// instances, including over-provisioned ones (fairness max/min ≈ 1 even at 64
+// instances for 16 callers). Under the push model there is no per-destination
+// busy rejection: every routed request is pushed to a healthy instance and
+// answered, so the run is strictly zero-error.
 func TestTransport_MultiInstance_Routing(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
@@ -151,12 +116,9 @@ func TestTransport_MultiInstance_Routing(t *testing.T) {
 			var responders []*responder
 			for i := 0; i < nInst; i++ {
 				instanceID := fmt.Sprintf("inst-%02d", i)
-				registerHealthy(t, c, serviceID, instanceID, "echo")
 				responders = append(responders, startResponder(t, c, responderOpts{
 					ServiceID:  serviceID,
 					InstanceID: instanceID,
-					Window:     25 * time.Millisecond,
-					AutoStart:  true,
 				}))
 			}
 
@@ -198,60 +160,40 @@ func TestTransport_MultiInstance_Routing(t *testing.T) {
 			for _, r := range responders {
 				r.Stop()
 			}
-			if m.mismatch != 0 {
-				t.Errorf("payload echo mismatches: %d", m.mismatch)
-			}
-			// destination_busy is the measured drift cost at 1x/2x provisioning
-			// (doc comment above); it must stay a small share, and any other
-			// error code is a failure.
-			for code, n := range m.errCodes {
-				if code != "503:destination_busy" {
-					t.Errorf("unexpected error %s: %d", code, n)
-				}
-			}
-			if busy := m.errCodes["503:destination_busy"]; busy > 0 {
-				rate := float64(busy) / float64(max(m.completed, 1))
-				t.Logf("BENCH|%s|busy_rejected=%d|busy_rate=%.3f%%", label, busy, 100*rate)
-				// Measured drift: 0.2-0.5% at 1x, ~0.005% at 2x, ~0 at 4x.
-				// The guard catches regressions (a broken RR would explode the
-				// share), not ordinary run-to-run variance.
-				if rate > 0.02 {
-					t.Errorf("destination_busy rate %.3f%% exceeds 2%% (provisioning regression?)", 100*rate)
-				}
-			}
+			assertCleanRun(t, label, m)
 		})
 	}
 }
 
 // TestTransport_CoreSaturation is the "engage all cores" measurement. Under
-// the direct-handoff request path a single MeshHub destination instance is
-// serial — mailbox(1) holds one outstanding request and the responder processes
-// one at a time (poll→respond) — so it cannot use more than ~2 cores no matter
-// how many callers are pointed at it (excess concurrency is rejected
-// destination_busy, not buffered). Parallel CPU work only appears when several
-// independent instances process messages concurrently.
+// the push model a destination instance accepts concurrent exchanges (each
+// push is served in its own HTTP goroutine), and the hub processes each
+// request inline in its handler goroutine — parallel CPU work appears as
+// soon as several independent exchanges are in flight.
 //
 // This scenario spreads load across N independent services, each with its own
-// responder instance and its own pool of M closed-loop callers (M=2 fills each
-// responder's mailbox(1)+processing pipeline: one request in flight, one waiting
-// in the mailbox — the queue-era M=8 filling a 1000-deep buffer has no direct-
-// handoff equivalent beyond 2). For every N in {1,2,4,8,16,32} it records:
-// aggregate RPS, p50/p99 latency, error rate, per-service delivery fairness,
-// and process CPU cores-equivalent. The question it answers: does aggregate
-// throughput and core utilization scale with independent parallelism (toward 32
-// cores), or does it hit a shared wall first — the registry RWMutex on every
-// Validate, the pollSlot registry mutex, GC, or loopback syscall throughput?
+// responder instance and its own pool of M closed-loop callers. For every N
+// in {1,2,4,8,16,32} it records: aggregate RPS, p50/p99 latency, error rate,
+// per-service delivery fairness, and process CPU cores-equivalent. The
+// question it answers: does aggregate throughput and core utilization scale
+// with independent parallelism (toward 32 cores), or does it hit a shared
+// wall first — the registry RWMutex on every route, GC, or loopback syscall
+// throughput?
+//
+// M=2 is the provisioning kept from the mailbox(1) era (two callers filled
+// handoff+processing); under push it is a conservative offered load, kept for
+// comparability with the historical logs.
 //
 // Run with the default GOMAXPROCS (= nproc). Compare cpu_cores across N: if it
-// stays ~2 regardless of N, the workload is not providing parallel work; if it
-// climbs toward the core count, cores are being engaged and the wall (if any)
-// is elsewhere.
+// stays flat regardless of N, the workload is not providing parallel work; if
+// it climbs toward the core count, cores are being engaged and the wall (if
+// any) is elsewhere.
 func TestTransport_CoreSaturation(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
 	const (
-		callersPerSvc = 2 // fills each responder's mailbox(1)+processing pipeline
+		callersPerSvc = 2
 		runDuration   = 6 * time.Second
 	)
 
@@ -262,12 +204,9 @@ func TestTransport_CoreSaturation(t *testing.T) {
 			responders := make([]*responder, 0, nSvc)
 			for g := 0; g < nSvc; g++ {
 				svc := fmt.Sprintf("svc-sat-%d-%d", nSvc, g)
-				registerHealthy(t, c, svc, "inst-0", "echo")
 				responders = append(responders, startResponder(t, c, responderOpts{
 					ServiceID:  svc,
 					InstanceID: "inst-0",
-					Window:     25 * time.Millisecond,
-					AutoStart:  true,
 				}))
 			}
 
@@ -346,105 +285,11 @@ func TestTransport_CoreSaturation(t *testing.T) {
 	}
 }
 
-// TestTransport_LongPoll_DeliveryLatency quantifies what happens when a
-// message is enqueued while a long poll is already blocked.
-//
-// Case A (control): the request is already handed off when the poll starts —
-// the poll's non-blocking mailbox check returns it immediately.
-//
-// Case B: the poll is blocked inside its window when the request arrives.
-// Under the mailbox(1) direct-handoff path the parked poller selects directly
-// on the instance mailbox, so a handoff wakes it immediately; Case B measures
-// that prompt-delivery lag (mark → responder receipt). The T-1 era queue
-// wakeup channel measured the same span at 123.7 µs p50; the 2026-12-10
-// mailbox(1) median is 312 µs — a measured regression logged in
-// docs/07-performance.md (the park select now multiplexes mailbox, event
-// queue, window timer, and done in one select). Before T-1 the blocked poll
-// missed the message until the window lapsed (p50 1.70 s at a 2 s window) —
-// the audit report's T-1/S-1 finding. The SDK documentation
-// (docs/integration-guide.md, "answers as soon as a message is available")
-// still matches the implementation.
-func TestTransport_LongPoll_DeliveryLatency(t *testing.T) {
-	h := startHarness(t, harnessOpts{})
-	c := newClient(t, h.url)
-
-	registerHealthy(t, c, "svc-bench-lp-resp", "inst-0", "echo")
-	const window = 2 * time.Second
-	var enqueueMark atomic.Int64
-	r := startResponder(t, c, responderOpts{
-		ServiceID:   "svc-bench-lp-resp",
-		InstanceID:  "inst-0",
-		Window:      window,
-		AutoStart:   false,
-		EnqueueMark: &enqueueMark,
-	})
-
-	// --- Case A: pre-queued message, poll starts after enqueue. ---
-	// No responder is running yet; a short-deadline caller enqueues the
-	// message and leaves (the message stays queued, the pending entry is
-	// cancelled by the caller's deadline).
-	enqueueMark.Store(time.Now().UnixNano())
-	outA := runClosedLoop(t, c, loopOpts{
-		SourceService:      "svc-bench-lp-caller",
-		DestinationService: "svc-bench-lp-resp",
-		Method:             "echo",
-		Workers:            1,
-		RunsPerWorker:      1,
-		CallTimeout:        300 * time.Millisecond,
-	})
-	mA := mergeOutcomes(outA)
-	t.Logf("BENCH|longpoll_caseA_enqueue|err=%v|fail_latency_p50=%s", keysOf(mA.errCodes), percentile(mA.failLatencies, 0.5))
-
-	r.Start() // responder begins polling; queue is non-empty → first poll returns immediately
-	waitFor(t, 5*time.Second, func() bool { return r.delivered.Load() == 1 })
-	pollRTT := time.Duration(r.lastPollNs.Load())
-	t.Logf("BENCH|longpoll_caseA_prequeued|first_poll_duration=%s|window=%s|immediate=%t",
-		pollRTT, window, pollRTT < window/2)
-	r.Stop()
-
-	// --- Case B: message arrives while a poll is blocked. ---
-	r2 := startResponder(t, c, responderOpts{
-		ServiceID:   "svc-bench-lp-resp",
-		InstanceID:  "inst-0",
-		Window:      window,
-		AutoStart:   true,
-		EnqueueMark: &enqueueMark,
-	})
-	// Let the first poll block (queue is empty after case A drain).
-	time.Sleep(400 * time.Millisecond)
-
-	var lags []time.Duration
-	var callerLats []time.Duration
-	for i := 0; i < 3; i++ {
-		// Ensure a poll is blocked with roughly (window - sleep) remaining.
-		time.Sleep(300 * time.Millisecond)
-		enqueueMark.Store(time.Now().UnixNano())
-		out := runClosedLoop(t, c, loopOpts{
-			SourceService:      "svc-bench-lp-caller",
-			DestinationService: "svc-bench-lp-resp",
-			Method:             "echo",
-			Workers:            1,
-			RunsPerWorker:      1,
-		})
-		m := mergeOutcomes(out)
-		if m.ok != 1 {
-			t.Fatalf("case B iteration %d: expected 1 successful exchange, got ok=%d errs=%v", i, m.ok, m.errCodes)
-		}
-		callerLats = append(callerLats, m.latencies[0])
-		lags = append(lags, time.Duration(r2.receiptLagNs.Load()))
-		t.Logf("BENCH|longpoll_caseB_iter%d|receipt_lag=%s|caller_latency=%s|window=%s",
-			i, lags[i], callerLats[i], window)
-	}
-	sortDurations(lags)
-	sortDurations(callerLats)
-	t.Logf("BENCH|longpoll_caseB_summary|receipt_lag_p50=%s|max=%s|caller_latency_p50=%s|max=%s",
-		percentile(lags, 0.5), lags[len(lags)-1],
-		percentile(callerLats, 0.5), callerLats[len(callerLats)-1])
-	r2.Stop()
-}
-
 // TestTransport_Publish_Fanout measures event publication throughput and
 // per-subscriber fan-out delivery for 1, 10 and 50 subscriber instances.
+// Pub/sub is unchanged by the push architecture: events are enqueued to each
+// subscriber's queue and drained by long polling — the consumers below count
+// drained events.
 func TestTransport_Publish_Fanout(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
@@ -453,7 +298,7 @@ func TestTransport_Publish_Fanout(t *testing.T) {
 		t.Run(fmt.Sprintf("S%d", nSubs), func(t *testing.T) {
 			serviceID := fmt.Sprintf("svc-bench-sub-%d", nSubs)
 			topic := fmt.Sprintf("bench-topic-%d", nSubs)
-			var responders []*responder
+			var consumers []*eventConsumer
 			for i := 0; i < nSubs; i++ {
 				instanceID := fmt.Sprintf("inst-%02d", i)
 				registerHealthy(t, c, serviceID, instanceID)
@@ -463,12 +308,9 @@ func TestTransport_Publish_Fanout(t *testing.T) {
 					t.Fatalf("subscribe %s/%s: %v", serviceID, instanceID, err)
 				}
 				cancel()
-				responders = append(responders, startResponder(t, c, responderOpts{
-					ServiceID:  serviceID,
-					InstanceID: instanceID,
-					Window:     25 * time.Millisecond,
-					AutoStart:  true,
-				}))
+				// A 5 s window keeps idle polling cheap; the queue wakeup
+				// channel makes delivery latency independent of the window.
+				consumers = append(consumers, startEventConsumer(t, c, serviceID, instanceID, 5*time.Second))
 			}
 			pubService := fmt.Sprintf("svc-bench-pub-%d", nSubs)
 			registerHealthy(t, c, pubService, "pub-0")
@@ -509,8 +351,8 @@ func TestTransport_Publish_Fanout(t *testing.T) {
 			drainStart := time.Now()
 			drained := waitFor(t, 60*time.Second, func() bool {
 				total := int64(0)
-				for _, r := range responders {
-					total += r.delivered.Load()
+				for _, ec := range consumers {
+					total += ec.delivered.Load()
 				}
 				return total >= int64(events*nSubs)
 			})
@@ -520,8 +362,8 @@ func TestTransport_Publish_Fanout(t *testing.T) {
 				nSubs, published, failed, float64(published)/pubElapsed.Seconds(),
 				pubElapsed/time.Duration(max(published, 1)), drained, drainElapsed.Round(time.Millisecond), nSubs)
 			logMemDelta(t, fmt.Sprintf("publish_fanout_s%d", nSubs), cpuBefore, cpuSeconds(), memBefore, readMem(), pubElapsed+drainElapsed)
-			for _, r := range responders {
-				r.Stop()
+			for _, ec := range consumers {
+				ec.Stop()
 			}
 		})
 	}
@@ -539,7 +381,10 @@ func TestTransport_ErrorContractProbe(t *testing.T) {
 	h := startHarness(t, harnessOpts{})
 	c := newClient(t, h.url)
 
-	registerHealthy(t, c, "svc-bench-ec-resp", "inst-0", "echo")
+	startResponder(t, c, responderOpts{
+		ServiceID:  "svc-bench-ec-resp",
+		InstanceID: "inst-0",
+	})
 	// A service whose only instance registered but never heartbeated: the
 	// router's healthy filter finds no target (no_healthy_instances).
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -548,7 +393,6 @@ func TestTransport_ErrorContractProbe(t *testing.T) {
 		InstanceID: "inst-nohb",
 		Name:       "svc-bench-ec-nohealthy",
 		Version:    "bench",
-		Address:    "bench://localhost",
 		Methods:    []string{"echo"},
 	})
 	cancel()

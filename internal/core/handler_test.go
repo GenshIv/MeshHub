@@ -404,32 +404,3 @@ func TestCore_HandleIncoming_RequestMHAuthRejected(t *testing.T) {
 		t.Error("validation error echoes the rejected credential value")
 	}
 }
-
-func TestCore_HandleIncoming_HTTPMethodOnResponseRejected(t *testing.T) {
-	core := NewCore()
-	ctx := context.Background()
-
-	err := core.Start(ctx)
-	if err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer core.Stop(ctx)
-
-	// Responses mirror the event rule: the field must be empty.
-	msg := &messaging.MessageEnvelope{
-		MessageID:   "msg-hm-004",
-		TraceID:     "trace-hm-004",
-		Source:      "svc-b",
-		Destination: "svc-a",
-		Type:        "response",
-		Method:      "test",
-		HTTPMethod:  "GET",
-		Timestamp:   1700000000,
-	}
-
-	_, err = core.HandleIncoming(ctx, msg)
-	valErr, ok := err.(*ValidationError)
-	if !ok || valErr.Field != "http_method" {
-		t.Errorf("Expected ValidationError for http_method on response, got: %v", err)
-	}
-}

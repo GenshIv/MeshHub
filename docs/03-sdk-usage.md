@@ -62,7 +62,10 @@ application/json` when there is a body.
 ## Service lifecycle: register → heartbeat → healthy
 
 A registered instance is **not** reachable yet. Only a heartbeat flips it to
-`healthy`; only healthy instances are routed to and polled.
+`healthy`; only healthy instances are routed to. Services that **receive**
+requests must register with `Address` set — the URL the hub pushes to (their
+`sdk.PushHandler` is mounted at `Address` + `sdk.PushPath`); a routed
+instance without an address fails the exchange with `502 delivery_failed`.
 
 ```go
 reg, err := client.Register(ctx, sdk.RegisterRequest{
@@ -70,6 +73,7 @@ reg, err := client.Register(ctx, sdk.RegisterRequest{
     InstanceID: "payments-1",
     Name:      "payments",          // optional metadata
     Version:   "1.0.0",             // optional
+    Address:   "http://10.0.0.5:9092", // required to RECEIVE requests
     Methods:   []string{"charge"},  // optional
 })
 if err != nil {
@@ -99,16 +103,17 @@ unregister require a non-zero generation.
 
 ### Caller — one blocking call
 
-`SendRequest` sends a `type=request` envelope and **blocks until the
-destination's response returns through MeshHub**; the response envelope is
-the return value (no second call needed):
+`SendRequest` sends a `type=request` envelope. The hub pushes it to the
+destination in one synchronous HTTP call; the destination's handler runs
+inside that call and its business response comes back **inline** — the
+response envelope is the return value (no second call, no polling):
 
 ```go
 reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 defer cancel()
 
 resp, err := client.SendRequest(reqCtx, &sdk.MessageEnvelope{
-    MessageID:   "req-1",              // MUST be globally unique
+    MessageID:   "req-1",              // informational; unique for readable logs
     TraceID:     "trace-1",            // carried end-to-end
     Source:      "caller",             // your service_id
     Destination: "payments",           // target service_id
@@ -117,27 +122,29 @@ resp, err := client.SendRequest(reqCtx, &sdk.MessageEnvelope{
     Timestamp:   time.Now().Unix(),
     Payload:     sdk.RawMessage(`{"amount":42}`),
 })
-if err != nil {
+if err == nil {
     // resp.ParentID == "req-1", resp.TraceID == "trace-1",
-    // resp.Source/Destination swapped. Validate correlation client-side.
+    // resp.Source/Destination swapped.
 }
 ```
 
 Behavior under failure:
 
 - The context deadline governs the wait. On expiry the error is a
-  `*TransportError` wrapping `context.DeadlineExceeded` — **the server may
-  still complete the exchange internally**. The SDK never retries.
+  `*TransportError` wrapping `context.DeadlineExceeded` — **the destination
+  may still complete the work** (nothing is pending in the hub; the answer
+  simply has nowhere to go). The SDK never retries.
 - The SDK pre-validates the envelope locally (message_id, trace_id, source,
   destination, `type=request`, method, non-zero timestamp, and — when set —
   `http_method` against the standard verb list, plus rejection of `mh_`
   hub credentials in `auth`) — invalid envelopes never reach the wire.
-- Any server-side send failure surfaces as `*APIError` carrying the
+- Any server-side delivery failure surfaces as `*APIError` carrying the
   server's typed code: `404 not_found` (unknown destination/method),
-  `503 no_healthy_instances` / `budget_exceeded` / `pending_limit_exceeded`,
-  `503 destination_busy`, `408 timeout`, `499 cancelled` — branch on
-  `apiErr.Code`/`apiErr.StatusCode` to tell permanent from transient
-  failures ([HTTP API](04-http-api.md#error-contract)).
+  `503 no_healthy_instances` / `capacity_exhausted` (in-flight array full),
+  `502 delivery_failed` (unreachable / non-2xx / malformed answer / no
+  registered address), `504 delivery_timeout`, `408 timeout`, `499
+  cancelled` — branch on `apiErr.Code`/`apiErr.StatusCode` to tell permanent
+  from transient failures ([HTTP API](04-http-api.md#error-contract)).
 
 ### Caller — one batch call
 
@@ -158,62 +165,64 @@ resps, err := client.SendRequestBatch(reqCtx, []*sdk.MessageEnvelope{
 ```
 
 - Every envelope is pre-validated locally with the same rules as
-  `SendRequest` (plus: no duplicate `message_id` inside the batch, and the
-  batch must not be empty) — one invalid envelope fails the whole call
-  **before anything reaches the wire**.
-- Server-side admission is all-or-nothing and the batch is size-bounded
-  (`400 batch_too_large` over the hub's `max_batch_requests`); see
-  [HTTP API — batch form](04-http-api.md#batch-form-json-array-body).
-- Legs parallelize across **distinct destinations**: a destination instance
-  holds one outstanding request (mailbox(1)), so two legs landing on the
-  same instance fail the call with `503 destination_busy`.
+  `SendRequest` (plus: the batch must not be empty) — one invalid envelope
+  fails the whole call **before anything reaches the wire**. Duplicate
+  `message_id` values are harmless (IDs are informational).
+- Server-side validation and routing are all-or-nothing and the batch is
+  size-bounded (`400 batch_too_large` over the hub's `max_batch_requests`);
+  see [HTTP API — batch form](04-http-api.md#batch-form-json-array-body).
+- Legs push **in parallel** through a fixed worker pool (synchronous
+  outside, parallel inside); each leg holds one in-flight capacity slot, so
+  a batch of N holds up to N slots. The first leg failure cancels the
+  siblings and fails the call.
 - Non-2xx answers surface as `*APIError` exactly like `SendRequest`.
 
-### Responder — poll and deliver
+### Responder — serve the push
+
+The destination runs a real HTTP server with `sdk.PushHandler` mounted at
+`sdk.PushPath` (`/meshhub/request`) and registers with that server's URL as
+its `Address`. The hub pushes each routed request there; your handler runs
+**synchronously inside the push call**, and its return value becomes the
+caller's response:
 
 ```go
-for {
-    env, err := client.Poll(ctx, "payments", "payments-1", 2*time.Second)
-    if err != nil {
-        var apiErr *sdk.APIError
-        if errors.As(err, &apiErr) && apiErr.Code == "timeout" {
-            continue // 408: idle window elapsed — NORMAL, not an error
+mux := http.NewServeMux()
+mux.Handle(sdk.PushPath, sdk.PushHandler("payments",
+    func(ctx context.Context, req *sdk.IncomingRequest) (sdk.RawMessage, error) {
+        // req.Payload is the caller's raw request bytes — decode with
+        // SilentJSON (see examples/request-response/responder/).
+        // req carries MessageID, TraceID, Source, Destination, Method,
+        // HTTPMethod, and Auth (the caller's transit credential — never
+        // logged, never validated by the SDK).
+        out, err := charge(ctx, req.Payload)
+        if err != nil {
+            return nil, err // → 500 handler_error; the error text is NEVER transmitted
         }
-        if ctx.Err() != nil {
-            return // shutting down
-        }
-        time.Sleep(250 * time.Millisecond)
-        continue
-    }
-    if env.Type != sdk.TypeRequest {
-        continue // events arrive through the same poll
-    }
-
-    _, err = client.DeliverResponse(ctx, &sdk.MessageEnvelope{
-        MessageID:   newMessageID(),          // fresh, unique
-        ParentID:    env.MessageID,           // the request's message_id
-        TraceID:     env.TraceID,             // same trace
-        Source:      "payments",              // responder
-        Destination: env.Source,              // SWAPPED
-        Method:      env.Method,              // same method
-        Type:        sdk.TypeResponse,
-        Timestamp:   time.Now().Unix(),
-        Payload:     appPayload,              // your application's bytes
-    })
-    var apiErr *sdk.APIError
-    if errors.As(err, &apiErr) && apiErr.Code == "unknown_pending" {
-        // 404: the requester already gave up — expected race; log and continue
-    }
-}
+        return out, nil // → 200; the hub wraps it into the response envelope
+    }))
+srv := &http.Server{Addr: ":9092", Handler: mux}
 ```
 
-`DeliverResponse` is validated server-side for correlation (ParentID,
-TraceID, swapped identity, method) — a mismatched response gets
-`404 unknown_pending`.
+The handler builds nothing itself: on success the SDK writes the response
+envelope (`parent_id` = the request's `message_id`, same `trace_id`,
+swapped source/destination, echoed `method`, fresh `message_id`, no `auth`)
+as the push call's HTTP response. Contract details the handler can rely on:
 
-> **One poll loop handles both message types.** A single poll serves both a
-> request handed off to the instance's poll slot and subscribed pub/sub
-> events; switch on `env.Type` (see `examples/combined/worker/`).
+- The handler's `ctx` is cancelled when the sender gives up or the hub's
+  delivery window expires — long-running handlers must watch it.
+- A returned error answers `500 handler_error` **without leaking the error
+  text**; business-level failures belong in the response payload with a nil
+  error.
+- Non-POST pushes get `405`; malformed JSON `400 invalid_json`; a
+  non-`request` envelope `400 validation_error`; a body over 10 MiB `413`.
+  The hub maps any non-2xx to `502 delivery_failed` for the sender.
+- `PushHandler(serviceID, handler)` panics on an empty service ID or a nil
+  handler — a construction-time programming error.
+
+> **Poll carries events only.** `GET /v1/messages/poll` no longer serves
+> requests — under the push model a request never waits in a queue. See the
+> Pub/Sub section below and `examples/combined/worker/` (push handler for
+> requests + poll loop for events in one service).
 
 ## Pub/Sub
 
@@ -262,7 +271,8 @@ defer func() {
     _, _ = client.Deregister(sctx, "notifier", "notifier-1", generation)
 }()
 
-// Events arrive through Poll — same loop as the responder above.
+// Events arrive through Poll — the poll path carries events only; requests
+// are pushed to the destination's push handler and never land in a queue.
 ```
 
 `Subscribe` and `Unsubscribe` are idempotent (subscribe twice = one
@@ -286,15 +296,15 @@ queue diagnostics.
 
 | Field | JSON | Required | Notes |
 |-------|------|----------|-------|
-| MessageID | `message_id` | yes | unique per message (server trusts callers — see E-4) |
-| ParentID | `parent_id` | on responses | = request's `message_id` |
+| MessageID | `message_id` | yes | informational identifier — never a correlation key (correlation happens through the synchronous push call); duplicates are harmless |
+| ParentID | `parent_id` | on responses | = request's `message_id`; stamped by the destination's `PushHandler` onto the response envelope |
 | TraceID | `trace_id` | yes | carried end-to-end |
 | WorkflowID | `workflow_id` | no | opaque passthrough; server does not interpret it |
-| Auth | `auth` | no | the single authentication field, mapped per hop (header toward the hub, this field toward the destination). On `SendRequest` you may set it explicitly to a per-destination key — the server transits it as-is; when empty, the server fills it from your bearer token. `mh_` credentials are never transited (the SDK rejects them locally, the server with `400`); events: the server overwrites any value; responses carry none. On `Poll` it carries what the sender/hub placed there |
+| Auth | `auth` | no | the single authentication field, mapped per hop (header toward the hub, this field toward the destination). On `SendRequest` you may set it explicitly to a per-destination key — the server transits it as-is; when empty, the server fills it from your bearer token. `mh_` credentials are never transited (the SDK rejects them locally, the server with `400`); events: the server overwrites any value. Response envelopes are constructed by the destination's `PushHandler` and carry no auth. On `Poll` (events) it carries the publisher's transited token |
 | Source | `source` | yes | a **service_id**, not an instance |
 | Destination | `destination` | requests/responses | NOT required for events |
 | Method | `method` | request/response | MUST be empty for events |
-| HTTPMethod | `http_method` | no (requests) | caller-declared HTTP verb transited to the destination (e.g. `"DELETE"`); distinct from `method`, the application-level operation. The server validates it against the standard verb list (case-insensitive), normalizes to upper case, and transits it unchanged. MUST be empty for events (the SDK rejects non-empty values locally) |
+| HTTPMethod | `http_method` | no (requests) | caller-declared HTTP verb transited to the destination (e.g. `"DELETE"`); distinct from `method`, the application-level operation. The server validates it against the standard verb list (case-insensitive), normalizes to upper case, and transits it unchanged. Only meaningful on requests; MUST be empty for events (the SDK rejects non-empty values locally) |
 | Topic | `topic` | events | |
 | Type | `type` | yes | `sdk.TypeRequest` / `TypeResponse` / `TypeEvent` |
 | Timestamp | `timestamp` | yes | Unix seconds, non-zero |
@@ -342,23 +352,26 @@ default:
 
 The full server error-code table is in [HTTP API](04-http-api.md#error-contract).
 Remember: `408 timeout` from `Poll` is a **normal** idle outcome, and
-request-path failures carry typed codes (`503 destination_busy`,
-`503 no_healthy_instances`, `404 not_found`, …) you can branch on.
+request-path failures carry typed codes (`502 delivery_failed`,
+`503 capacity_exhausted`, `504 delivery_timeout`, `404 not_found`, …) you
+can branch on.
 
 ## Best practices
 
-1. **Generate globally unique MessageIDs** (e.g. atomic sequence + service
-   prefix). The server keys pending requests by MessageID and silently
-   overwrites duplicates — reusing an ID space across processes corrupts
-   correlation (finding E-4).
+1. **Keep MessageIDs unique for readability** (e.g. atomic sequence +
+   service prefix). They are informational — correlation happens through the
+   synchronous push call and duplicate IDs are harmless — but unique IDs
+   make logs, traces, and analytics readable.
 2. **Heartbeat every ~10 s** for long-lived services; timeout is 30 s. A
    program that never heartbeats can neither receive nor be routed to.
 3. **Bound every call with a context**; make the caller's deadline exceed
-   the responder's poll window plus expected work time.
+   the destination's expected work time (and stay inside the hub's push
+   delivery backstop, `push_delivery_timeout`, default 30 s).
 4. **Client deadline ≠ delivery outcome.** A `DeadlineExceeded` on
-   `SendRequest` is indeterminate — the response may still arrive and be
-   dropped as an orphan. Decide per business case whether to retry with a
-   NEW MessageID and idempotency handling.
+   `SendRequest` is indeterminate — the destination may have already
+   completed the work; nothing is pending in the hub, so the answer simply
+   has nowhere to go. Decide per business case whether to retry with
+   idempotency handling.
 5. **Clean up with a fresh bounded context** on shutdown (5 s is the example
    convention): unsubscribe → deregister.
 6. **Treat poll 408 as "try again"**, not an error.

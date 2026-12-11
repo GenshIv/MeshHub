@@ -101,9 +101,10 @@ func startStubServer(t *testing.T) string {
 // <MeshHub price per message> = <real-hub cost at W> − <stub cost at W>
 //
 // for cpu_seconds, alloc_per_s and the inverse of msg/s. The real-hub side
-// of the difference also includes the responder-side work (poll loop, echo,
-// response delivery), because the stub exchange needs no responder — both
-// sides are "everything that is not the caller's own generate/send/verify".
+// of the difference also includes the responder-side work (push handler,
+// echo, response write), because the stub exchange needs no responder —
+// both sides are "everything that is not the caller's own
+// generate/send/verify".
 // The stub must stay wire-compatible with the SDK contract (parseable
 // response envelope, payload echo) or the generator would measure errors
 // instead of transport cost.

@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -46,7 +45,6 @@ func setupJWTTransitTest(t *testing.T, phase auth.AuthPhase, jwtSecret string) *
 	// Build the mux with middleware manually for httptest
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages/request", server.handleMessageRequest)
-	mux.HandleFunc("/v1/messages/response", server.handleMessageResponse)
 	mux.HandleFunc("/v1/messages/poll", server.handlePollQueue)
 	mux.HandleFunc("/v1/messages/publish", server.handlePublishEvent)
 	mux.HandleFunc("/v1/services/register", server.handleRegister)
@@ -340,93 +338,42 @@ func jtPostJSON(t *testing.T, url, path, body, bearer string) (int, string) {
 }
 
 // TestJWTTransit_RequestCarriesTokenToDestination verifies request scheme 1
-// (pass-through): a request whose envelope leaves "auth" empty is enqueued for
-// the destination with the caller's JWT stamped from the Authorization header.
-// B responds after polling, which releases the still-blocked request handler
-// before the test server shuts down.
+// (pass-through): a request whose envelope leaves "auth" empty is pushed to
+// the destination with the caller's JWT stamped from the Authorization
+// header. The push responder captures the envelope exactly as it arrived.
 func TestJWTTransit_RequestCarriesTokenToDestination(t *testing.T) {
 	ts := setupJWTTransitTest(t, auth.PhaseProtected, jwtTransitSecret)
 	defer ts.close()
 
 	apiKeyB := ts.issueCredential(t, "svc-b", "inst-b")
+	responder := newPushTestResponder(t)
 
-	// Service A registers with a JWT; service B with an mh_ credential.
+	// Service A registers with a JWT; service B points at the live responder.
 	claimsA := `{"service_id":"svc-a","instance_id":"inst-a"}`
 	jwtA := signJWTTransit(t, jwtTransitSecret, claimsA)
 	if status := ts.registerInstance(t, "svc-a", "inst-a", jwtA); status != http.StatusOK {
 		t.Fatalf("svc-a registration with JWT failed: status %d", status)
 	}
-	if status := ts.registerInstanceWithMethods(t, "svc-b", "inst-b", apiKeyB, []string{"test"}); status != http.StatusOK {
+	if status := ts.registerInstanceAt(t, "svc-b", "inst-b", apiKeyB, responder.url, []string{"test"}); status != http.StatusOK {
 		t.Fatalf("svc-b registration failed: status %d", status)
 	}
 	jtHeartbeat(t, ts, "svc-b", "inst-b", apiKeyB)
 
 	// A sends a request to B with its JWT; the envelope carries no explicit
-	// "auth", so the hub stamps the transit token from the header. The call
-	// blocks until B responds or the server shuts down; run it in a goroutine
-	// and ignore the outcome — the assertion is on what B polls.
+	// "auth", so the hub stamps the transit token from the header before push.
 	reqBody := `{"message_id":"msg-req-001","trace_id":"trace-req-001","source":"svc-a","destination":"svc-b","type":"request","method":"test","timestamp":1700000000,"payload":{}}`
-	req, _ := http.NewRequest(http.MethodPost, ts.url+"/v1/messages/request", strings.NewReader(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+jwtA)
-	// Surface an early failure (4xx/5xx) instead of silently swallowing it —
-	// the 200 response only arrives after the blocking call completes.
-	postErrCh := make(chan string, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			postErrCh <- "transport error: " + err.Error()
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			buf := new(bytes.Buffer)
-			buf.ReadFrom(resp.Body)
-			postErrCh <- fmt.Sprintf("status %d: %s", resp.StatusCode, buf.String())
-			return
-		}
-		// Status 200: drain when the server finally responds or shuts down.
-		io.Copy(io.Discard, resp.Body)
-	}()
-	select {
-	case msg := <-postErrCh:
-		t.Fatalf("request POST failed before enqueue: %s", msg)
-	case <-time.After(300 * time.Millisecond):
-	}
-
-	// B polls — the long poll waits until the request is enqueued, then returns
-	// the envelope carrying the transited token.
-	pollURL := ts.url + "/v1/messages/poll?service_id=svc-b&instance_id=inst-b&timeout=3s"
-	pollReq, _ := http.NewRequest(http.MethodGet, pollURL, nil)
-	pollReq.Header.Set("Authorization", "Bearer "+apiKeyB)
-	resp, err := http.DefaultClient.Do(pollReq)
-	if err != nil {
-		t.Fatalf("svc-b poll failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		buf := new(bytes.Buffer)
-		buf.ReadFrom(resp.Body)
-		t.Fatalf("svc-b poll failed: status %d, body %s", resp.StatusCode, buf.String())
-	}
-	buf := new(bytes.Buffer)
-	buf.ReadFrom(resp.Body)
-	bodyStr := buf.String()
-
-	if !strings.Contains(bodyStr, "msg-req-001") {
-		t.Fatalf("svc-b did not receive the request envelope; body: %s", bodyStr)
-	}
-	if !strings.Contains(bodyStr, `"auth":"`+jwtA+`"`) {
-		t.Errorf("polled envelope does not carry the transited JWT; body: %s", bodyStr)
-	}
-
-	// B responds to the request. This releases the blocked request handler so
-	// the test server can shut down cleanly (httptest.Server.Close waits for
-	// in-flight requests). The response path intentionally carries no auth.
-	respBody := `{"message_id":"msg-resp-001","parent_id":"msg-req-001","trace_id":"trace-req-001","source":"svc-b","destination":"svc-a","type":"response","method":"test","timestamp":1700000001,"payload":{}}`
-	status, respBodyStr := jtPostJSON(t, ts.url, "/v1/messages/response", respBody, apiKeyB)
+	status, body := jtPostJSON(t, ts.url, "/v1/messages/request", reqBody, jwtA)
 	if status != http.StatusOK {
-		t.Fatalf("svc-b response failed: status %d, body %s", status, respBodyStr)
+		t.Fatalf("request POST failed: status %d, body %s", status, body)
+	}
+
+	// The pushed envelope carries the transited JWT.
+	env, ok := responder.findByMessageID("msg-req-001")
+	if !ok {
+		t.Fatalf("svc-b did not receive the request envelope (responder got %d envelopes)", responder.count())
+	}
+	if env.Auth != jwtA {
+		t.Errorf("pushed envelope carries auth %q, want the transited JWT", env.Auth)
 	}
 }
 
@@ -439,13 +386,14 @@ func TestJWTTransit_RequestExplicitAuthTransited(t *testing.T) {
 	defer ts.close()
 
 	apiKeyB := ts.issueCredential(t, "svc-b", "inst-b")
+	responder := newPushTestResponder(t)
 
 	claimsA := `{"service_id":"svc-a","instance_id":"inst-a"}`
 	jwtA := signJWTTransit(t, jwtTransitSecret, claimsA)
 	if status := ts.registerInstance(t, "svc-a", "inst-a", jwtA); status != http.StatusOK {
 		t.Fatalf("svc-a registration with JWT failed: status %d", status)
 	}
-	if status := ts.registerInstanceWithMethods(t, "svc-b", "inst-b", apiKeyB, []string{"test"}); status != http.StatusOK {
+	if status := ts.registerInstanceAt(t, "svc-b", "inst-b", apiKeyB, responder.url, []string{"test"}); status != http.StatusOK {
 		t.Fatalf("svc-b registration failed: status %d", status)
 	}
 	jtHeartbeat(t, ts, "svc-b", "inst-b", apiKeyB)
@@ -455,64 +403,21 @@ func TestJWTTransit_RequestExplicitAuthTransited(t *testing.T) {
 	// the body key untouched (destination-level auth).
 	destKey := "per-service-key-for-svc-b"
 	reqBody := fmt.Sprintf(`{"message_id":"msg-req-002","trace_id":"trace-req-002","source":"svc-a","destination":"svc-b","type":"request","method":"test","timestamp":1700000000,"payload":{},"auth":%q}`, destKey)
-	req, _ := http.NewRequest(http.MethodPost, ts.url+"/v1/messages/request", strings.NewReader(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+jwtA)
-	postErrCh := make(chan string, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			postErrCh <- "transport error: " + err.Error()
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			buf := new(bytes.Buffer)
-			buf.ReadFrom(resp.Body)
-			postErrCh <- fmt.Sprintf("status %d: %s", resp.StatusCode, buf.String())
-			return
-		}
-		io.Copy(io.Discard, resp.Body)
-	}()
-	select {
-	case msg := <-postErrCh:
-		t.Fatalf("request POST failed before enqueue: %s", msg)
-	case <-time.After(300 * time.Millisecond):
-	}
-
-	// B polls — the envelope must carry the caller's explicit key, not the JWT.
-	pollURL := ts.url + "/v1/messages/poll?service_id=svc-b&instance_id=inst-b&timeout=3s"
-	pollReq, _ := http.NewRequest(http.MethodGet, pollURL, nil)
-	pollReq.Header.Set("Authorization", "Bearer "+apiKeyB)
-	resp, err := http.DefaultClient.Do(pollReq)
-	if err != nil {
-		t.Fatalf("svc-b poll failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		buf := new(bytes.Buffer)
-		buf.ReadFrom(resp.Body)
-		t.Fatalf("svc-b poll failed: status %d, body %s", resp.StatusCode, buf.String())
-	}
-	buf := new(bytes.Buffer)
-	buf.ReadFrom(resp.Body)
-	bodyStr := buf.String()
-
-	if !strings.Contains(bodyStr, "msg-req-002") {
-		t.Fatalf("svc-b did not receive the request envelope; body: %s", bodyStr)
-	}
-	if !strings.Contains(bodyStr, `"auth":"`+destKey+`"`) {
-		t.Errorf("polled envelope does not carry the explicit per-destination key; body: %s", bodyStr)
-	}
-	if strings.Contains(bodyStr, jwtA) {
-		t.Error("polled envelope carries the caller JWT instead of the explicit body key")
-	}
-
-	// B responds to release the blocked request handler.
-	respBody := `{"message_id":"msg-resp-002","parent_id":"msg-req-002","trace_id":"trace-req-002","source":"svc-b","destination":"svc-a","type":"response","method":"test","timestamp":1700000001,"payload":{}}`
-	status, respBodyStr := jtPostJSON(t, ts.url, "/v1/messages/response", respBody, apiKeyB)
+	status, body := jtPostJSON(t, ts.url, "/v1/messages/request", reqBody, jwtA)
 	if status != http.StatusOK {
-		t.Fatalf("svc-b response failed: status %d, body %s", status, respBodyStr)
+		t.Fatalf("request POST failed: status %d, body %s", status, body)
+	}
+
+	// The pushed envelope carries the caller's explicit key, not the JWT.
+	env, ok := responder.findByMessageID("msg-req-002")
+	if !ok {
+		t.Fatalf("svc-b did not receive the request envelope (responder got %d envelopes)", responder.count())
+	}
+	if env.Auth != destKey {
+		t.Errorf("pushed envelope carries auth %q, want the explicit per-destination key %q", env.Auth, destKey)
+	}
+	if env.Auth == jwtA {
+		t.Error("pushed envelope carries the caller JWT instead of the explicit body key")
 	}
 }
 
@@ -543,78 +448,5 @@ func TestJWTTransit_RequestMHAuthRejected(t *testing.T) {
 	// The credential value must never be echoed in the error.
 	if strings.Contains(body, "mh_svc_a_deadbeef") {
 		t.Error("error message echoes the rejected credential value")
-	}
-}
-
-// TestJWTTransit_ResponseAuthNotCarried verifies the response path carries no
-// auth: an "auth" value supplied in a responder's body is cleared by the hub
-// and never reaches the requester's blocked request call.
-func TestJWTTransit_ResponseAuthNotCarried(t *testing.T) {
-	ts := setupJWTTransitTest(t, auth.PhaseProtected, jwtTransitSecret)
-	defer ts.close()
-
-	apiKeyB := ts.issueCredential(t, "svc-b", "inst-b")
-
-	claimsA := `{"service_id":"svc-a","instance_id":"inst-a"}`
-	jwtA := signJWTTransit(t, jwtTransitSecret, claimsA)
-	if status := ts.registerInstance(t, "svc-a", "inst-a", jwtA); status != http.StatusOK {
-		t.Fatalf("svc-a registration with JWT failed: status %d", status)
-	}
-	if status := ts.registerInstanceWithMethods(t, "svc-b", "inst-b", apiKeyB, []string{"test"}); status != http.StatusOK {
-		t.Fatalf("svc-b registration failed: status %d", status)
-	}
-	jtHeartbeat(t, ts, "svc-b", "inst-b", apiKeyB)
-
-	// A sends a request; the blocking POST returns the response envelope.
-	reqBody := `{"message_id":"msg-req-004","trace_id":"trace-req-004","source":"svc-a","destination":"svc-b","type":"request","method":"test","timestamp":1700000000,"payload":{}}`
-	req, _ := http.NewRequest(http.MethodPost, ts.url+"/v1/messages/request", strings.NewReader(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+jwtA)
-	respCh := make(chan string, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			respCh <- "transport error: " + err.Error()
-			return
-		}
-		defer resp.Body.Close()
-		buf := new(bytes.Buffer)
-		buf.ReadFrom(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			respCh <- fmt.Sprintf("status %d: %s", resp.StatusCode, buf.String())
-			return
-		}
-		respCh <- buf.String()
-	}()
-
-	// Give the request time to enqueue, then B polls and responds — this time
-	// with an "auth" value in the response body that must not transit.
-	time.Sleep(300 * time.Millisecond)
-	pollURL := ts.url + "/v1/messages/poll?service_id=svc-b&instance_id=inst-b&timeout=3s"
-	pollReq, _ := http.NewRequest(http.MethodGet, pollURL, nil)
-	pollReq.Header.Set("Authorization", "Bearer "+apiKeyB)
-	pollResp, err := http.DefaultClient.Do(pollReq)
-	if err != nil {
-		t.Fatalf("svc-b poll failed: %v", err)
-	}
-	pollResp.Body.Close()
-
-	injected := "injected-response-auth"
-	respBody := fmt.Sprintf(`{"message_id":"msg-resp-004","parent_id":"msg-req-004","trace_id":"trace-req-004","source":"svc-b","destination":"svc-a","type":"response","method":"test","timestamp":1700000001,"payload":{},"auth":%q}`, injected)
-	status, bodyStr := jtPostJSON(t, ts.url, "/v1/messages/response", respBody, apiKeyB)
-	if status != http.StatusOK {
-		t.Fatalf("svc-b response failed: status %d, body %s", status, bodyStr)
-	}
-
-	select {
-	case out := <-respCh:
-		if strings.Contains(out, injected) {
-			t.Errorf("response envelope delivered to the requester carries the injected auth value: %s", out)
-		}
-		if strings.Contains(out, `"auth":"`) {
-			t.Errorf("response envelope must not carry any auth field: %s", out)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the response to return to the requester")
 	}
 }

@@ -2,7 +2,6 @@ package messaging
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -344,53 +343,6 @@ func TestMessaging_SubscriptionsNotInheritedAfterReregister(t *testing.T) {
 	}
 }
 
-// TestMessaging_ShutdownReturnsDistinctError verifies that shutdown returns
-// ErrMessagingShutdown instead of ErrInstanceDeregistered.
-func TestMessaging_ShutdownReturnsDistinctError(t *testing.T) {
-	msg, reg := newTestMessaging()
-
-	// Register services
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "svc-a", InstanceID: "svc-a-001", Address: "localhost:8081", Methods: []string{"test"},
-	})
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "svc-b", InstanceID: "svc-b-001", Address: "localhost:8082", Methods: []string{"test"},
-	})
-
-	// Send heartbeats so instances become healthy
-	reg.UpdateHeartbeat("svc-a", "svc-a-001", time.Now())
-	reg.UpdateHeartbeat("svc-b", "svc-b-001", time.Now())
-
-	// Send request (will block waiting for response)
-	req := &MessageEnvelope{
-		MessageID: "msg-shutdown-001", TraceID: "trace-shutdown-001",
-		Source: "svc-a", Destination: "svc-b", Type: "request", Method: "test",
-		Timestamp: time.Now().Unix(), Payload: []byte(`{}`),
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := msg.SendRequest(context.Background(), req)
-		done <- err
-	}()
-
-	// Wait a bit for request to be registered and blocked
-	time.Sleep(50 * time.Millisecond)
-
-	// Shutdown messaging component
-	msg.Shutdown()
-
-	// SendRequest should return ErrMessagingShutdown, not ErrInstanceDeregistered
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrMessagingShutdown) {
-			t.Errorf("Expected ErrMessagingShutdown, got: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("SendRequest did not return after shutdown")
-	}
-}
-
 // TestMessaging_ShutdownWakesAllPollers verifies that shutdown wakes all blocked pollers.
 func TestMessaging_ShutdownWakesAllPollers(t *testing.T) {
 	msg, reg := newTestMessaging()
@@ -504,56 +456,5 @@ func TestMessaging_ShutdownIdempotent(t *testing.T) {
 	msg.Shutdown()
 
 	// Second shutdown should not panic or error
-	msg.Shutdown()
-}
-
-// TestMessaging_DeregisterErrorRemainsDistinct verifies that deregistration still returns
-// ErrInstanceDeregistered (not ErrMessagingShutdown).
-func TestMessaging_DeregisterErrorRemainsDistinct(t *testing.T) {
-	msg, reg := newTestMessaging()
-
-	// Register services
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "svc-a", InstanceID: "svc-a-001", Address: "localhost:8081", Methods: []string{"test"},
-	})
-	reg.Register(registry.ServiceInfo{
-		ServiceID: "svc-b", InstanceID: "svc-b-001", Address: "localhost:8082", Methods: []string{"test"},
-	})
-
-	// Send heartbeats so instances become healthy
-	reg.UpdateHeartbeat("svc-a", "svc-a-001", time.Now())
-	reg.UpdateHeartbeat("svc-b", "svc-b-001", time.Now())
-
-	// Send request (will block waiting for response)
-	req := &MessageEnvelope{
-		MessageID: "msg-dereg-001", TraceID: "trace-dereg-001",
-		Source: "svc-a", Destination: "svc-b", Type: "request", Method: "test",
-		Timestamp: time.Now().Unix(), Payload: []byte(`{}`),
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := msg.SendRequest(context.Background(), req)
-		done <- err
-	}()
-
-	// Wait for request to be registered and blocked
-	time.Sleep(50 * time.Millisecond)
-
-	// Deregister target instance (not shutdown)
-	reg.Deregister("svc-b", "svc-b-001", 0)
-	msg.HandleInstanceDeregistered("svc-b", "svc-b-001", 0)
-
-	// SendRequest should return ErrInstanceDeregistered, not ErrMessagingShutdown
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrInstanceDeregistered) {
-			t.Errorf("Expected ErrInstanceDeregistered, got: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("SendRequest did not return after deregistration")
-	}
-
-	// Cleanup
 	msg.Shutdown()
 }

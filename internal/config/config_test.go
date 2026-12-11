@@ -52,6 +52,12 @@ func TestDefaultReturnsPreservedDefaults(t *testing.T) {
 	if cfg.MaxBodySizeBytes != 10*1024*1024 {
 		t.Errorf("MaxBodySizeBytes = %d, want %d", cfg.MaxBodySizeBytes, 10*1024*1024)
 	}
+	if cfg.MaxInflightRequests != 65536 {
+		t.Errorf("MaxInflightRequests = %d, want 65536", cfg.MaxInflightRequests)
+	}
+	if cfg.PushDeliveryTimeout != 30*time.Second {
+		t.Errorf("PushDeliveryTimeout = %v, want 30s", cfg.PushDeliveryTimeout)
+	}
 	if cfg.AuthPhase != auth.PhaseObserve {
 		t.Errorf("AuthPhase = %v, want PhaseObserve", cfg.AuthPhase)
 	}
@@ -294,6 +300,79 @@ func TestInvalidMaxBodySizeRejected(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "max_body_size_bytes") {
 			t.Errorf("content %s: error %q does not name the field", content, err.Error())
 		}
+	}
+}
+
+// TestMaxInflightRequestsFromEnv verifies MESHUB_MAX_INFLIGHT_REQUESTS is
+// honored, and wins over a file value when both are set.
+func TestMaxInflightRequestsFromEnv(t *testing.T) {
+	cfg, err := load("", envFrom(map[string]string{
+		EnvMaxInflightRequests: "2048",
+	}))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.MaxInflightRequests != 2048 {
+		t.Errorf("MaxInflightRequests = %d, want 2048", cfg.MaxInflightRequests)
+	}
+
+	path := writeFile(t, `{"max_inflight_requests": 512}`)
+	cfg, err = load(path, envFrom(map[string]string{
+		EnvMaxInflightRequests: "1024",
+	}))
+	if err != nil {
+		t.Fatalf("load with file: %v", err)
+	}
+	if cfg.MaxInflightRequests != 1024 {
+		t.Errorf("MaxInflightRequests = %d, want 1024 (env wins over file)", cfg.MaxInflightRequests)
+	}
+}
+
+// TestRequestPathKnobsFromFile verifies the file-only push_delivery_timeout and
+// the file form of max_inflight_requests.
+func TestRequestPathKnobsFromFile(t *testing.T) {
+	path := writeFile(t, `{"max_inflight_requests": 512, "push_delivery_timeout": "5s"}`)
+	cfg, err := load(path, envFrom(nil))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.MaxInflightRequests != 512 {
+		t.Errorf("MaxInflightRequests = %d, want 512", cfg.MaxInflightRequests)
+	}
+	if cfg.PushDeliveryTimeout != 5*time.Second {
+		t.Errorf("PushDeliveryTimeout = %v, want 5s", cfg.PushDeliveryTimeout)
+	}
+}
+
+// TestInvalidRequestPathKnobsRejected verifies non-positive or malformed values
+// for the new knobs are rejected with errors naming the offending field.
+func TestInvalidRequestPathKnobsRejected(t *testing.T) {
+	cases := []struct {
+		content string
+		field   string
+	}{
+		{`{"max_inflight_requests": 0}`, "max_inflight_requests"},
+		{`{"max_inflight_requests": -1}`, "max_inflight_requests"},
+		{`{"push_delivery_timeout": "0s"}`, "push_delivery_timeout"},
+		{`{"push_delivery_timeout": "-5s"}`, "push_delivery_timeout"},
+		{`{"push_delivery_timeout": "not-a-duration"}`, "push_delivery_timeout"},
+	}
+	for _, tc := range cases {
+		path := writeFile(t, tc.content)
+		if _, err := load(path, envFrom(nil)); err == nil {
+			t.Errorf("content %s: expected error, got none", tc.content)
+		} else if !strings.Contains(err.Error(), tc.field) {
+			t.Errorf("content %s: error %q does not name the field %q", tc.content, err.Error(), tc.field)
+		}
+	}
+
+	// A non-integer env value is rejected too.
+	if _, err := load("", envFrom(map[string]string{
+		EnvMaxInflightRequests: "many",
+	})); err == nil {
+		t.Error("env max_inflight_requests=many: expected error, got none")
+	} else if !strings.Contains(err.Error(), "max_inflight_requests") {
+		t.Errorf("env error %q does not name the field", err.Error())
 	}
 }
 

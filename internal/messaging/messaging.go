@@ -10,16 +10,23 @@ import (
 // Messaging handles message delivery between services.
 // Data Plane component.
 type Messaging interface {
-	// SendRequest sends a synchronous request and waits for a response.
+	// SendRequest sends a request and returns the destination's response. The
+	// exchange is a single synchronous push: the request is routed to a healthy
+	// destination instance and handed to it over one blocking HTTP call to its
+	// registered address; the instance's business response is the response of
+	// that same call. There is no queue, mailbox, pending entry, or separate
+	// response leg. Failures (unreachable destination, non-2xx answer, exhausted
+	// delivery window, full capacity array) are immediate and typed; none are
+	// retried or buffered.
 	SendRequest(ctx context.Context, msg *MessageEnvelope) (*MessageEnvelope, error)
 
 	// SendRequestBatch sends a batch of request envelopes whose routes were
 	// already resolved by the caller (routes must be parallel to msgs; the
-	// batch path never re-routes). Prepare resolves budget, admission and
-	// pending registration for the whole batch with O(1) lock acquisitions,
-	// then each leg acquires its queue, enqueues, and waits in its own
-	// goroutine. Responses are returned in input order; the first leg
-	// failure cancels the siblings and the batch returns that error.
+	// batch path never re-routes). Externally synchronous, internally parallel:
+	// every leg is a full synchronous push executed in its own pool worker, and
+	// the call blocks until all legs finish. Responses are returned in input
+	// order; the first leg failure cancels the siblings and the batch returns
+	// that error.
 	SendRequestBatch(ctx context.Context, msgs []*MessageEnvelope, routes []*router.RouteResult) ([]*MessageEnvelope, error)
 
 	// PublishEvent publishes an asynchronous event to all subscribers of the topic.
@@ -40,28 +47,12 @@ type Messaging interface {
 	// ListTopics returns all topics that have subscribers.
 	ListTopics() []string
 
-	// DeliverResponse delivers a response back to the waiting request.
-	DeliverResponse(msg *MessageEnvelope) bool
-
-	// DeliverResponseWithAuth delivers a response with responder identity validation.
-	// Validates that the authenticated principal matches the expected responder
-	// stored in the pending request before delivering.
-	DeliverResponseWithAuth(msg *MessageEnvelope, serviceID, instanceID string) bool
-
 	// HandleInstanceDeregistered is called when an instance deregisters.
-	// Cleans up the queue for the specific registration generation.
-	// If generation is 0, cleans up all generations (wildcard).
+	// Cleans up the pub/sub queue and subscriptions for the specific
+	// registration generation. If generation is 0, cleans up all generations
+	// (wildcard). The request path holds no per-instance state, so nothing else
+	// is torn down.
 	HandleInstanceDeregistered(serviceID, instanceID string, generation uint64)
-
-	// HandleInstanceUnhealthy is called when the registry marks an instance
-	// unhealthy (heartbeat timeout — a silent death, not a graceful deregister).
-	// It releases the in-flight request legs targeting that registration so the
-	// callers' waiters unblock and the pool workers / handler goroutines pinned
-	// to a responder that may never answer are freed. Unlike
-	// HandleInstanceDeregistered it does NOT tear down the mailbox slot or event
-	// queue: an unhealthy instance can recover (a later heartbeat restores
-	// StateHealthy and re-admits it to routing), so its queues are preserved.
-	HandleInstanceUnhealthy(serviceID, instanceID string, generation uint64)
 
 	// EnqueueDirect enqueues a message directly to an instance's queue without routing.
 	// Caller must provide the generation for identity-bound delivery.

@@ -325,13 +325,16 @@ func NewServer(coreInstance core.Core, config ServerConfig, logger *logging.Logg
 	return s
 }
 
-// Start begins listening on the configured address.
-func (s *Server) Start() error {
+// Handler assembles the complete request-handling chain — endpoints,
+// authentication middleware, metrics middleware — without binding a listener.
+// Callers may serve it on their own listener (for example, TLS termination in
+// front of an in-process hub). Each call builds a fresh chain; calling it
+// multiple times is harmless.
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	// Register endpoints
 	mux.HandleFunc("/v1/messages/request", s.handleMessageRequest)
-	mux.HandleFunc("/v1/messages/response", s.handleMessageResponse)
 	mux.HandleFunc("/v1/messages/poll", s.handlePollQueue)
 	mux.HandleFunc("/v1/messages/publish", s.handlePublishEvent)
 	mux.HandleFunc("/v1/services/register", s.handleRegister)
@@ -384,9 +387,14 @@ func (s *Server) Start() error {
 	// skips /metrics itself so collection is never recursively instrumented.
 	handler = s.metricsMiddleware(handler)
 
+	return handler
+}
+
+// Start begins listening on the configured address.
+func (s *Server) Start() error {
 	s.server = &http.Server{
 		Addr:         s.config.Address,
-		Handler:      handler,
+		Handler:      s.Handler(),
 		ReadTimeout:  s.config.ReadTimeout,
 		WriteTimeout: s.config.WriteTimeout,
 		IdleTimeout:  s.config.IdleTimeout,
@@ -432,23 +440,49 @@ func (s *Server) validateIdentity(principal *auth.Principal, serviceID, instance
 	return ""
 }
 
+// requestLogExchange is one logical exchange's identity for the access-log
+// record. The single-envelope path produces one; the batch path one per
+// envelope — a batch may span several traces and destinations, and a single
+// record per HTTP call would collapse them all into the first envelope's
+// attributes, losing every other exchange from the analytics model.
+type requestLogExchange struct {
+	traceID     string
+	source      string
+	destination string
+}
+
 // handleMessageRequest handles POST /v1/messages/request.
 func (s *Server) handleMessageRequest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	traceID := ""
-	var source, destination string
+	// One access-log record per logical exchange. Nil until an envelope-
+	// bearing point is reached: a pre-parse rejection (bad JSON, wrong
+	// method, empty or oversized batch, source mismatch) logs the bare
+	// HTTP-level record with no envelope attributes, as before.
+	var exchanges []requestLogExchange
+	batched := false
 
 	defer func() {
 		duration := time.Since(start)
-		rec := logging.Record(logging.LevelInfo, "http.request")
-		rec.Method = r.Method
-		rec.Path = r.URL.Path
-		rec.TraceID = traceID
-		rec.Source = source
-		rec.Destination = destination
-		rec.Status = parseHTTPStatusHeader(w)
-		rec.DurationMs = duration.Milliseconds()
-		s.logger.Info(rec)
+		if len(exchanges) == 0 {
+			exchanges = []requestLogExchange{{}}
+		}
+		status := parseHTTPStatusHeader(w)
+		for _, ex := range exchanges {
+			rec := logging.Record(logging.LevelInfo, "http.request")
+			rec.Method = r.Method
+			rec.Path = r.URL.Path
+			rec.TraceID = ex.traceID
+			rec.Source = ex.source
+			rec.Destination = ex.destination
+			rec.Status = status
+			rec.DurationMs = duration.Milliseconds()
+			if batched {
+				// Marks the multiplexing: every record of a batch call
+				// carries the call's shared status and wall duration.
+				rec.BatchSize = len(exchanges)
+			}
+			s.logger.Info(rec)
+		}
 	}()
 
 	// Validate HTTP method
@@ -482,7 +516,8 @@ func (s *Server) handleMessageRequest(w http.ResponseWriter, r *http.Request) {
 	// one call (all-or-nothing admission; responses returned in request
 	// order). The single-envelope object form continues below unchanged.
 	if isJSONArrayBody(body) {
-		traceID, source, destination = s.handleRequestBatch(w, r, body)
+		exchanges = s.handleRequestBatch(w, r, body)
+		batched = len(exchanges) > 0
 		return
 	}
 
@@ -493,9 +528,7 @@ func (s *Server) handleMessageRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	traceID = env.TraceID
-	source = env.Source
-	destination = env.Destination
+	exchanges = []requestLogExchange{{traceID: env.TraceID, source: env.Source, destination: env.Destination}}
 
 	// Single auth field, two schemes: an explicit "auth" in the request body
 	// is the caller's per-destination key and is transited as-is (mh_ values
@@ -520,8 +553,8 @@ func (s *Server) handleMessageRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stage 1: Core returns error for not-yet-implemented delivery
-	// If we get here with a result envelope, serialize it back
+	// The push completed inside the core call: serialize the business
+	// response back as this call's 200 body.
 	if resultEnv != nil {
 		resultBytes, err := resultEnv.MarshalEnvelope()
 		if err != nil {
@@ -692,77 +725,6 @@ func (s *Server) handlePollQueue(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(msgBytes)
-}
-
-// handleMessageResponse handles POST /v1/messages/response.
-func (s *Server) handleMessageResponse(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	traceID := ""
-	var source, destination string
-
-	defer func() {
-		duration := time.Since(start)
-		rec := logging.Record(logging.LevelInfo, "http.response")
-		rec.Method = r.Method
-		rec.Path = r.URL.Path
-		rec.TraceID = traceID
-		rec.Source = source
-		rec.Destination = destination
-		rec.DurationMs = duration.Milliseconds()
-		s.logger.Info(rec)
-	}()
-
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-
-	// Validate Content-Type
-	contentType := r.Header.Get("Content-Type")
-	if !isJSONContentType(contentType) {
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", fmt.Sprintf("unsupported content-type: %s", contentType))
-		return
-	}
-
-	// Read body
-	r.Body = http.MaxBytesReader(w, r.Body, s.config.MaxBodySizeBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "read_error", "failed to read body")
-		return
-	}
-
-	// Parse envelope
-	env, err := messaging.ParseEnvelope(body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON or message format")
-		return
-	}
-
-	// The response path carries no auth: clear any client-supplied value so
-	// a responder can never inject a token into the requester's view.
-	env.Auth = ""
-
-	traceID = env.TraceID
-	source = env.Source
-	destination = env.Destination
-
-	// Validate authenticated principal matches expected responder (if present)
-	principal := s.getPrincipal(r)
-	var delivered bool
-	if principal != nil {
-		delivered = s.core.DeliverResponseWithAuth(env, principal.ServiceID, principal.InstanceID)
-	} else {
-		// Observe mode: use unauthenticated delivery
-		delivered = s.core.DeliverResponse(env)
-	}
-
-	if !delivered {
-		writeError(w, http.StatusNotFound, "unknown_pending", "no pending request found for this response")
-		return
-	}
-
-	writeJSONResponse(w, http.StatusOK, &StatusResponse{Status: "delivered"})
 }
 
 // handleRegister handles POST /v1/services/register.

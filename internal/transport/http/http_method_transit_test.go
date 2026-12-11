@@ -1,10 +1,8 @@
 package http
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,11 +15,14 @@ import (
 // These tests cover the envelope's optional http_method transit field: the
 // hub validates it (whitelist, normalized to upper case) and transits it
 // unchanged to the destination. The hub never executes the HTTP request
-// itself — interpretation is the destination's job.
+// itself — interpretation is the destination's job. Under the push model the
+// request is delivered to a live push responder, which captures the exact
+// envelope that arrived.
 
 // hmSetup starts a core and a plain (no-auth) test server, registers the
-// destination svc-b as healthy, and returns the server URL.
-func hmSetup(t *testing.T) (core.Core, *httptest.Server) {
+// destination svc-b as healthy with a live push responder address, and
+// returns the server and the responder.
+func hmSetup(t *testing.T) (core.Core, *httptest.Server, *pushTestResponder) {
 	t.Helper()
 	coreInstance := core.NewCore()
 	ctx := context.Background()
@@ -30,9 +31,11 @@ func hmSetup(t *testing.T) (core.Core, *httptest.Server) {
 	}
 
 	ts := newPubSubTestServer(t, coreInstance)
+	responder := newPushTestResponder(t)
 
-	// Register the destination and heartbeat it so routing can reach it.
-	regBody := `{"service_id":"svc-b","instance_id":"inst-b","name":"svc-b","methods":["test"]}`
+	// Register the destination with the live responder address and heartbeat
+	// it so routing can push to it.
+	regBody := fmt.Sprintf(`{"service_id":"svc-b","instance_id":"inst-b","name":"svc-b","address":%q,"methods":["test"]}`, responder.url)
 	if status, body := jtPostJSON(t, ts.URL, "/v1/services/register", regBody, ""); status != http.StatusOK {
 		t.Fatalf("svc-b registration failed: status %d, body %s", status, body)
 	}
@@ -41,7 +44,7 @@ func hmSetup(t *testing.T) (core.Core, *httptest.Server) {
 		t.Fatalf("svc-b heartbeat failed: status %d, body %s", status, body)
 	}
 
-	return coreInstance, ts
+	return coreInstance, ts, responder
 }
 
 // hmTeardown stops the core and closes the test server.
@@ -53,96 +56,33 @@ func hmTeardown(t *testing.T, coreInstance core.Core, ts *httptest.Server) {
 	coreInstance.Stop(ctx)
 }
 
-// hmPostRequest sends a request envelope from a goroutine (the handler blocks
-// until the destination responds) and fails the test on early 4xx/5xx. It
-// mirrors the JWT transit test's blocking-call pattern.
-func hmPostRequest(t *testing.T, url, reqBody string) chan string {
-	t.Helper()
-	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages/request", strings.NewReader(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-	postErrCh := make(chan string, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			postErrCh <- "transport error: " + err.Error()
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			buf := new(bytes.Buffer)
-			buf.ReadFrom(resp.Body)
-			postErrCh <- fmt.Sprintf("status %d: %s", resp.StatusCode, buf.String())
-			return
-		}
-		io.Copy(io.Discard, resp.Body)
-	}()
-	select {
-	case msg := <-postErrCh:
-		t.Fatalf("request POST failed before enqueue: %s", msg)
-	case <-time.After(300 * time.Millisecond):
-	}
-	return postErrCh
-}
-
-// hmPoll fetches the next envelope queued for svc-b.
-func hmPoll(t *testing.T, url string) string {
-	t.Helper()
-	pollURL := url + "/v1/messages/poll?service_id=svc-b&instance_id=inst-b&timeout=3s"
-	pollReq, _ := http.NewRequest(http.MethodGet, pollURL, nil)
-	resp, err := http.DefaultClient.Do(pollReq)
-	if err != nil {
-		t.Fatalf("svc-b poll failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		buf := new(bytes.Buffer)
-		buf.ReadFrom(resp.Body)
-		t.Fatalf("svc-b poll failed: status %d, body %s", resp.StatusCode, buf.String())
-	}
-	buf := new(bytes.Buffer)
-	buf.ReadFrom(resp.Body)
-	return buf.String()
-}
-
-// hmRespond delivers a response for the given request so the blocked request
-// handler is released before the test server shuts down.
-func hmRespond(t *testing.T, url, parentID string) {
-	t.Helper()
-	respBody := fmt.Sprintf(`{"message_id":"msg-resp-%s","parent_id":"%s","trace_id":"trace-hm","source":"svc-b","destination":"svc-a","type":"response","method":"test","timestamp":1700000001,"payload":{}}`, parentID, parentID)
-	status, body := jtPostJSON(t, url, "/v1/messages/response", respBody, "")
-	if status != http.StatusOK {
-		t.Fatalf("svc-b response failed: status %d, body %s", status, body)
-	}
-}
-
 // TestHTTPMethodTransit_RequestCarriesMethodToDestination verifies the happy
-// path: a request declaring http_method "post" (lower case) is delivered to
-// the destination normalized to upper case.
+// path: a request declaring http_method "post" (lower case) is pushed to the
+// destination normalized to upper case.
 func TestHTTPMethodTransit_RequestCarriesMethodToDestination(t *testing.T) {
-	coreInstance, ts := hmSetup(t)
+	coreInstance, ts, responder := hmSetup(t)
 	defer hmTeardown(t, coreInstance, ts)
 
 	reqBody := `{"message_id":"msg-hm-001","trace_id":"trace-hm","source":"svc-a","destination":"svc-b","type":"request","method":"test","http_method":"post","timestamp":1700000000,"payload":{}}`
-	hmPostRequest(t, ts.URL, reqBody)
-
-	bodyStr := hmPoll(t, ts.URL)
-	if !strings.Contains(bodyStr, "msg-hm-001") {
-		t.Fatalf("svc-b did not receive the request envelope; body: %s", bodyStr)
-	}
-	if !strings.Contains(bodyStr, `"http_method":"POST"`) {
-		t.Errorf("polled envelope does not carry the normalized http_method; body: %s", bodyStr)
-	}
-	if strings.Contains(bodyStr, `"http_method":"post"`) {
-		t.Error("polled envelope contains the un-normalized http_method value")
+	status, body := jtPostJSON(t, ts.URL, "/v1/messages/request", reqBody, "")
+	if status != http.StatusOK {
+		t.Fatalf("request POST failed: status %d, body %s", status, body)
 	}
 
-	hmRespond(t, ts.URL, "msg-hm-001")
+	env, ok := responder.findByMessageID("msg-hm-001")
+	if !ok {
+		t.Fatalf("svc-b did not receive the request envelope (responder got %d envelopes)", responder.count())
+	}
+	if env.HTTPMethod != "POST" {
+		t.Errorf("pushed envelope carries http_method %q, want normalized %q", env.HTTPMethod, "POST")
+	}
 }
 
 // TestHTTPMethodTransit_InvalidMethodRejected verifies that a non-standard
-// verb is rejected with the canonical validation error before enqueue.
+// verb is rejected with the canonical validation error before anything is
+// pushed.
 func TestHTTPMethodTransit_InvalidMethodRejected(t *testing.T) {
-	coreInstance, ts := hmSetup(t)
+	coreInstance, ts, responder := hmSetup(t)
 	defer hmTeardown(t, coreInstance, ts)
 
 	reqBody := `{"message_id":"msg-hm-002","trace_id":"trace-hm","source":"svc-a","destination":"svc-b","type":"request","method":"test","http_method":"FETCH","timestamp":1700000000,"payload":{}}`
@@ -153,25 +93,37 @@ func TestHTTPMethodTransit_InvalidMethodRejected(t *testing.T) {
 	if !strings.Contains(body, `"error":"validation_error"`) || !strings.Contains(body, `"field":"http_method"`) {
 		t.Errorf("unexpected error contract for invalid http_method: %s", body)
 	}
+	if n := responder.count(); n != 0 {
+		t.Errorf("responder received %d envelopes after rejected request, want 0", n)
+	}
 }
 
 // TestHTTPMethodTransit_EmptyFieldUnchanged verifies backward compatibility:
 // without http_method the standard path is untouched and the field is
-// omitted from the delivered envelope.
+// omitted from the pushed envelope.
 func TestHTTPMethodTransit_EmptyFieldUnchanged(t *testing.T) {
-	coreInstance, ts := hmSetup(t)
+	coreInstance, ts, responder := hmSetup(t)
 	defer hmTeardown(t, coreInstance, ts)
 
 	reqBody := `{"message_id":"msg-hm-003","trace_id":"trace-hm","source":"svc-a","destination":"svc-b","type":"request","method":"test","timestamp":1700000000,"payload":{}}`
-	hmPostRequest(t, ts.URL, reqBody)
-
-	bodyStr := hmPoll(t, ts.URL)
-	if !strings.Contains(bodyStr, "msg-hm-003") {
-		t.Fatalf("svc-b did not receive the request envelope; body: %s", bodyStr)
-	}
-	if strings.Contains(bodyStr, "http_method") {
-		t.Errorf("empty http_method must be omitted from the delivered envelope; body: %s", bodyStr)
+	status, body := jtPostJSON(t, ts.URL, "/v1/messages/request", reqBody, "")
+	if status != http.StatusOK {
+		t.Fatalf("request POST failed: status %d, body %s", status, body)
 	}
 
-	hmRespond(t, ts.URL, "msg-hm-003")
+	env, ok := responder.findByMessageID("msg-hm-003")
+	if !ok {
+		t.Fatalf("svc-b did not receive the request envelope (responder got %d envelopes)", responder.count())
+	}
+	if env.HTTPMethod != "" {
+		t.Errorf("pushed envelope carries http_method %q, want empty", env.HTTPMethod)
+	}
+	// Wire form: the empty field must be omitted (omitempty).
+	wire, err := env.MarshalEnvelope()
+	if err != nil {
+		t.Fatalf("marshal captured envelope: %v", err)
+	}
+	if strings.Contains(string(wire), "http_method") {
+		t.Errorf("empty http_method must be omitted from the pushed envelope; wire: %s", wire)
+	}
 }

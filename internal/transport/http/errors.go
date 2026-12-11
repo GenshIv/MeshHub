@@ -61,17 +61,23 @@ func (s *Server) mapCoreError(w http.ResponseWriter, err error) {
 			writeError(w, http.StatusNotFound, "not_found", "target instance deregistered")
 		case "messaging_shutdown":
 			writeError(w, http.StatusServiceUnavailable, "messaging_shutdown", "component shutting down")
-		case "unknown_pending":
-			writeError(w, http.StatusNotFound, "unknown_pending", "no pending request for response")
+		case "delivery_failed":
+			// The push to the destination instance did not produce a
+			// business response (unreachable, malformed answer, or non-2xx
+			// status). The exchange failed at the transport layer; no retry
+			// is performed — the sender must re-issue the request.
+			writeError(w, http.StatusBadGateway, "delivery_failed", e.Message)
+		case "delivery_timeout":
+			// The destination accepted the push but did not answer within
+			// the delivery window. The request is not buffered anywhere.
+			writeError(w, http.StatusGatewayTimeout, "delivery_timeout", "destination did not respond within the delivery timeout")
+		case "capacity_exhausted":
+			// The in-flight capacity array is full — structural backpressure.
+			// The hub does not buffer or arbitrate; the sender gets an
+			// immediate rejection and may retry or spread across instances.
+			writeError(w, http.StatusServiceUnavailable, "capacity_exhausted", "in-flight request capacity is exhausted")
 		case "budget_exceeded":
 			writeError(w, http.StatusServiceUnavailable, "budget_exceeded", "memory budget exceeded")
-		case "pending_limit_exceeded":
-			writeError(w, http.StatusServiceUnavailable, "pending_limit_exceeded", "pending request limit exceeded")
-		case "destination_busy":
-			// Transient backpressure: the destination generation already has
-			// one request outstanding (mailbox(1), no buffering). 503 signals
-			// the caller to retry later or spread across instances.
-			writeError(w, http.StatusServiceUnavailable, "destination_busy", "destination already has a request outstanding")
 		default:
 			writeError(w, http.StatusInternalServerError, e.Code, e.Message)
 		}
