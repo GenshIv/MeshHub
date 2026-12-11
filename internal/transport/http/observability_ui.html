@@ -1,0 +1,673 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshHub — Transport Activity</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --panel2: #23262d; --line: #33373f;
+    --text: #d7dae0; --muted: #8b919c; --accent: #5aa7e7; --warn: #e0a458;
+    --bad: #d06a6a; --ok: #7fb77e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+           padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; font-weight: 600; }
+  header input { background: var(--panel2); border: 1px solid var(--line);
+                 color: var(--text); padding: 6px 8px; border-radius: 4px; min-width: 220px; }
+  header button { background: var(--accent); border: 0; color: #0b0d10; font-weight: 600;
+                  padding: 7px 14px; border-radius: 4px; cursor: pointer; }
+  #statusMsg { color: var(--muted); font-size: 12px; }
+  #statusMsg.err { color: var(--bad); }
+  .banner { padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+            color: var(--muted); font-size: 12.5px; }
+  .banner b { color: var(--text); }
+  .banner .dropped { color: var(--warn); }
+  main.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px 16px; }
+  @media (max-width: 1000px) { main.grid { grid-template-columns: 1fr; } }
+  section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+                  padding: 12px 14px; min-width: 0; }
+  section.panel h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+  .note { color: var(--muted); font-size: 11.5px; margin: 2px 0 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line);
+           white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  td.num, th.num { text-align: right; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: var(--panel2); }
+  tr.selected { background: #2a3140; }
+  tr.dimmed { opacity: 0.35; }
+  tr.hl { background: #33301f; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 11px;
+           border: 1px solid var(--line); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-bottom: 10px; }
+  .stat { min-width: 90px; }
+  .stat .v { font-size: 19px; font-weight: 600; }
+  .stat .l { color: var(--muted); font-size: 11px; }
+  .chart { margin: 6px 0 12px; }
+  .chart .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+  .chart .bar { background: var(--accent); height: 10px; border-radius: 2px; min-width: 1px; }
+  .chart .lbl { color: var(--muted); font-size: 11px; width: 150px; flex: none;
+                overflow: hidden; text-overflow: ellipsis; }
+  .chart .cnt { color: var(--muted); font-size: 11px; flex: none; }
+  .chip { display: inline-block; background: var(--panel2); border: 1px solid var(--accent);
+          color: var(--accent); border-radius: 10px; padding: 1px 9px; font-size: 12px;
+          margin: 0 0 8px; cursor: pointer; }
+  .empty { color: var(--muted); font-style: italic; padding: 6px 0; }
+  .detail { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; }
+  .detail h3 { font-size: 12.5px; margin: 8px 0 4px; color: var(--muted); font-weight: 600; }
+  .kv { color: var(--muted); font-size: 12px; margin: 2px 0; }
+  .kv b { color: var(--text); font-weight: 500; }
+  footer { color: var(--muted); font-size: 11.5px; padding: 10px 16px 20px;
+           border-top: 1px solid var(--line); margin-top: 4px; }
+  code { background: var(--panel2); padding: 0 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MeshHub — Transport Activity</h1>
+  <input id="adminSecret" type="password" placeholder="Admin secret (X-Admin-Secret)"
+         autocomplete="off" spellcheck="false">
+  <button id="refreshBtn" type="button">Refresh</button>
+  <span id="statusMsg">enter the admin secret and press Refresh</span>
+</header>
+
+<div class="banner" id="windowBanner">No data loaded.</div>
+
+<main class="grid">
+  <section class="panel" id="panelA">
+    <h2>A · Activity overview</h2>
+    <div class="note">Completed exchanges in the retained window. Time dynamics and the
+      duration histogram are display-side buckets over the retained records —
+      they reconcile exactly with the exchange count.</div>
+    <div id="panelAContent" class="empty">Not loaded.</div>
+  </section>
+
+  <section class="panel" id="panelB">
+    <h2>B · Directions (From → To)</h2>
+    <div class="note">Only observed directions exist; a direction absent from the window is
+      an absence of observations, never a broken link. Click a row to filter the trace
+      list in panel C.</div>
+    <div id="panelBContent" class="empty">Not loaded.</div>
+  </section>
+
+  <section class="panel" id="panelC">
+    <h2>C · TraceID chains</h2>
+    <div class="note">TraceID is a grouping key of observed exchanges — the same ID may
+      appear in unrelated executions. No causal claim is made between the exchanges of
+      a chain.</div>
+    <div id="panelCContent" class="empty">Not loaded.</div>
+  </section>
+
+  <section class="panel" id="panelD">
+    <h2>D · Deviations</h2>
+    <div class="note">Statistical signals from provisional heuristics over the retained
+      window — never established causes, never lifecycle findings. Click a row to jump to
+      its context (direction or trace).</div>
+    <div id="panelDContent" class="empty">Not loaded.</div>
+  </section>
+
+  <section class="panel" id="panelE">
+    <h2>E · Process reconstruction</h2>
+    <div class="note">Observed inter-service processes over completed exchanges only: one
+      <code>http.request</code> with a TraceID is one exchange (From → To); the response is
+      part of its exchange, and <code>http.response</code> / <code>http.poll</code> /
+      <code>http.publish</code> records do not participate. Sequences are observed order —
+      never causality; a TraceID is a grouping key that may be reused. Gaps are observed
+      intervals — never fabricated links. Click a process to see its reconstruction.</div>
+    <div id="panelEContent" class="empty">Not loaded.</div>
+  </section>
+</main>
+
+<footer>
+  Reliability notes: the window is a <b>trailing sample</b> of recent observations under
+  drop-oldest retention — absence of observation is not proof of absence of activity.
+  Every retained record is either a completed exchange or counted in the exclusions
+  (<code>non_request_events</code> + <code>no_trace_id</code>). Error results (4xx/5xx)
+  are completed exchanges and are counted like any other; <code>status</code> is shown
+  as received, never classified. Service rows are an overlay on exchange counts — never
+  a measured internal service state.
+</footer>
+
+<script>
+"use strict";
+
+// ---- state --------------------------------------------------------------
+const state = {
+  behavior: null,     // last /v1/observability/behavior response
+  events: null,       // last /v1/observability/events response
+  processes: null,    // last /v1/observability/processes response (Stage 9.10)
+  secret: "",
+  directionFilter: null,   // {source, destination} or null
+  selectedTrace: null,     // trace id string or null
+  selectedTraceData: null, // /v1/observability/trace/{id} response or null
+  serviceHighlight: null,  // service id string or null
+  selectedProcess: null,   // trace id of the open process reconstruction or null
+  selectedProcessData: null // /v1/observability/process/{id} response or null
+};
+
+const $ = (id) => document.getElementById(id);
+
+// esc escapes untrusted strings (service IDs, trace IDs, evidence, messages are
+// client-supplied values and must never be interpreted as markup).
+function esc(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+}
+
+function fmtTs(ts) {
+  if (!ts) return "no timestamp";
+  try { return new Date(ts).toLocaleString(); } catch (e) { return String(ts); }
+}
+
+function num(v) { return (v == null || isNaN(v)) ? "—" : String(v); }
+function f1(v) { return (v == null || isNaN(v)) ? "—" : (Math.round(v * 10) / 10).toFixed(1); }
+
+// isExchange mirrors the processor's admission rule exactly:
+// Event == "http.request" && TraceID != "". Status is never consulted.
+function isExchange(rec) {
+  return rec && rec.event === "http.request" && rec.trace_id && rec.trace_id !== "";
+}
+
+function setStatus(msg, isErr) {
+  const el = $("statusMsg");
+  el.textContent = msg;
+  el.className = isErr ? "err" : "";
+}
+
+// ---- data access --------------------------------------------------------
+async function api(path) {
+  const headers = state.secret ? { "X-Admin-Secret": state.secret } : {};
+  const resp = await fetch(path, { headers });
+  if (resp.status === 401) throw new Error("unauthorized — check the admin secret");
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  return resp.json();
+}
+
+async function refresh() {
+  state.secret = $("adminSecret").value.trim();
+  try {
+    state.behavior = await api("/v1/observability/behavior");
+    state.events = await api("/v1/observability/events");
+    state.processes = await api("/v1/observability/processes");
+    // keep an open trace detail in sync only if it still exists
+    if (state.selectedTrace) await loadTraceDetail(state.selectedTrace, true);
+    if (state.selectedProcess) await loadProcessDetail(state.selectedProcess, true);
+    renderAll();
+    setStatus("loaded " + new Date().toLocaleTimeString());
+  } catch (e) {
+    setStatus(String(e.message || e), true);
+  }
+}
+
+// loadProcessDetail fetches the reconstruction of one process (Stage 9.10).
+async function loadProcessDetail(traceId, silent) {
+  try {
+    state.selectedProcessData = await api("/v1/observability/process/" + encodeURIComponent(traceId));
+    if (!silent) renderPanelE();
+  } catch (e) {
+    if (!silent) { setStatus(String(e.message || e), true); }
+    state.selectedProcessData = null;
+  }
+}
+
+async function loadTraceDetail(traceId, silent) {
+  try {
+    state.selectedTraceData = await api("/v1/observability/trace/" + encodeURIComponent(traceId));
+    if (!silent) renderPanelC();
+  } catch (e) {
+    if (!silent) { setStatus(String(e.message || e), true); }
+    state.selectedTraceData = null;
+  }
+}
+
+// ---- rendering ----------------------------------------------------------
+function renderAll() {
+  renderBanner();
+  renderPanelA();
+  renderPanelB();
+  renderPanelC();
+  renderPanelD();
+  renderPanelE();
+}
+
+function renderBanner() {
+  const b = state.behavior;
+  if (!b) return;
+  const w = b.window;
+  const dropped = w.dropped > 0
+    ? ' · <span class="dropped">dropped: ' + w.dropped + " (evicted by drop-oldest)</span>"
+    : "";
+  $("windowBanner").innerHTML =
+    "Window: <b>" + esc(fmtTs(w.oldest_timestamp)) + "</b> … <b>" + esc(fmtTs(w.newest_timestamp)) +
+    "</b> · retained: <b>" + w.retained + "</b>" + dropped +
+    " — trailing sample of recent observations; absence of observation is not proof of absence.";
+}
+
+// bucketCounts spreads values into at most n equal buckets over [min, max].
+function bucketCounts(values, min, max, n) {
+  const counts = new Array(n).fill(0);
+  if (max <= min || values.length === 0) return counts;
+  const width = (max - min) / n;
+  for (const v of values) {
+    let i = Math.floor((v - min) / width);
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    counts[i]++;
+  }
+  return counts;
+}
+
+function renderBars(counts, labels) {
+  const max = Math.max(1, ...counts);
+  let html = '<div class="chart">';
+  for (let i = 0; i < counts.length; i++) {
+    const wpc = Math.round((counts[i] / max) * 100);
+    html += '<div class="row"><span class="lbl" title="' + esc(labels ? labels[i] : "") + '">' +
+      esc(labels ? labels[i] : "") + '</span><span class="bar" style="width:' + wpc +
+      '%"></span><span class="cnt">' + counts[i] + "</span></div>";
+  }
+  return html + "</div>";
+}
+
+function renderPanelA() {
+  const b = state.behavior;
+  const el = $("panelAContent");
+  if (!b) return;
+  if (b.exchanges === 0) {
+    el.className = "empty";
+    el.textContent = "No completed exchanges in the retained window.";
+    return;
+  }
+  el.className = "";
+  let html = '<div class="stats">';
+  html += '<div class="stat"><div class="v">' + b.exchanges + '</div><div class="l">exchanges</div></div>';
+  html += '<div class="stat"><div class="v">' + b.with_duration + '</div><div class="l">with duration</div></div>';
+  html += '<div class="stat"><div class="v">' + f1(b.mean_duration_ms) + '</div><div class="l">mean ms</div></div>';
+  html += '<div class="stat"><div class="v">' + f1(b.median_duration_ms) + '</div><div class="l">median ms</div></div>';
+  html += '<div class="stat"><div class="v">' + b.min_duration_ms + '</div><div class="l">min ms</div></div>';
+  html += '<div class="stat"><div class="v">' + b.max_duration_ms + '</div><div class="l">max ms</div></div>';
+  html += '<div class="stat"><div class="v">' + b.exchange_span_ms + '</div><div class="l">span ms</div></div>';
+  html += "</div>";
+  html += '<div class="kv">Exchange time range: <b>' + esc(fmtTs(b.exchange_oldest_timestamp)) +
+    "</b> … <b>" + esc(fmtTs(b.exchange_newest_timestamp)) + "</b></div>";
+  html += '<div class="kv">Exclusions (not exchanges): <b>' + b.exclusions.non_request_events +
+    "</b> non-request events + <b>" + b.exclusions.no_trace_id + '</b> requests without trace ID = <b>' +
+    b.exclusions.total + "</b> — every retained record is an exchange or counted here.</div>";
+
+  // Time dynamics: bucket exchange timestamps from the raw retained records,
+  // using the same admission rule as Behavior().
+  const exchanges = (state.events && state.events.records ? state.events.records : []).filter(isExchange);
+  const ts = exchanges.map((r) => r.timestamp).filter((t) => t > 0);
+  if (ts.length >= 2) {
+    const min = Math.min(...ts), max = Math.max(...ts);
+    const n = Math.min(20, ts.length);
+    const counts = bucketCounts(ts, min, max, n);
+    const width = (max - min) / n;
+    const labels = counts.map((_, i) => fmtTs(Math.round(min + i * width)));
+    html += "<h3>Exchange count over time (display-side buckets)</h3>";
+    html += renderBars(counts, labels);
+  } else {
+    html += '<div class="kv">Time dynamics: insufficient timestamped exchanges (&lt; 2 distinct timestamps).</div>';
+  }
+
+  // Duration histogram over non-zero durations of admitted exchanges.
+  const durs = exchanges.map((r) => r.duration_ms).filter((d) => d > 0);
+  if (durs.length >= 1) {
+    const min = 0, max = Math.max(...durs);
+    const counts = bucketCounts(durs, min, max, Math.min(20, 10));
+    const width = (max - min) / counts.length;
+    const labels = counts.map((_, i) => Math.round(min + i * width) + "–" + Math.round(min + (i + 1) * width) + " ms");
+    html += "<h3>Duration distribution (non-zero durations, ms)</h3>";
+    html += renderBars(counts, labels);
+  } else {
+    html += '<div class="kv">Duration distribution: no exchange carries a non-zero duration.</div>';
+  }
+  el.innerHTML = html;
+}
+
+function visibleTraces() {
+  const b = state.behavior;
+  if (!b) return [];
+  if (!state.directionFilter) return b.traces || [];
+  const f = state.directionFilter;
+  return (b.traces || []).filter((t) =>
+    (t.pairs || []).some((p) => p.source === f.source && p.destination === f.destination));
+}
+
+function renderPanelB() {
+  const b = state.behavior;
+  const el = $("panelBContent");
+  if (!b) return;
+  if (!b.by_direction || b.by_direction.length === 0) {
+    el.className = "empty";
+    el.textContent = "No observed directions in the retained window.";
+    return;
+  }
+  el.className = "";
+  let html = "<table><thead><tr><th>From</th><th>To</th><th class='num'>Exch</th>" +
+    "<th class='num'>Intervals</th><th class='num'>Span ms</th><th class='num'>Mean ms</th>" +
+    "<th class='num'>Median ms</th><th class='num'>Max ms</th><th class='num'>Last ms</th>" +
+    "<th>Baseline</th><th class='num'>½ earlier/later*</th></tr></thead><tbody>";
+  b.by_direction.forEach((d, i) => {
+    const f = state.directionFilter;
+    const sel = f && f.source === d.source && f.destination === d.destination;
+    const hl = state.serviceHighlight && (d.source === state.serviceHighlight || d.destination === state.serviceHighlight);
+    const cls = [sel ? "selected" : "", hl ? "hl" : "", f && !sel ? "dimmed" : ""].join(" ");
+    html += '<tr class="clickable ' + cls + '" data-i="' + i + '"><td>' + esc(d.source) + "</td><td>" +
+      esc(d.destination) + '</td><td class="num">' + d.total + '</td><td class="num">' + d.intervals +
+      '</td><td class="num">' + d.span_ms + '</td><td class="num">' + f1(d.mean_duration_ms) +
+      '</td><td class="num">' + f1(d.median_duration_ms) + '</td><td class="num">' + d.max_duration_ms +
+      '</td><td class="num">' + d.last_duration_ms + '</td><td>' +
+      (d.enough_for_baseline ? '<span class="badge ok">enough</span>' : '<span class="badge warn">insufficient history</span>') +
+      '</td><td class="num">' + d.earlier_exchanges + " / " + d.later_exchanges + "</td></tr>";
+  });
+  html += "</tbody></table>";
+  html += '<div class="note">* window-midpoint halves — a preliminary observation, never an established baseline. ' +
+    "Span/interval statistics with 0 mean fewer than two timestamped exchanges, not zero activity.</div>";
+  el.innerHTML = html;
+  el.querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const d = b.by_direction[Number(tr.dataset.i)];
+      const f = state.directionFilter;
+      if (f && f.source === d.source && f.destination === d.destination) {
+        state.directionFilter = null; // toggle off
+      } else {
+        state.directionFilter = { source: d.source, destination: d.destination };
+      }
+      renderPanelB();
+      renderPanelC();
+    });
+  });
+}
+
+function renderPanelC() {
+  const b = state.behavior;
+  const el = $("panelCContent");
+  if (!b) return;
+  const traces = visibleTraces();
+  let html = "";
+  if (state.directionFilter) {
+    const f = state.directionFilter;
+    html += '<span class="chip" id="clearFilter" title="click to clear">direction: ' +
+      esc(f.source) + " → " + esc(f.destination) + " ✕</span>";
+  }
+  if (traces.length === 0) {
+    html += '<div class="empty">No traces' + (state.directionFilter ? " for the selected direction" : " in the retained window") + ".</div>";
+  } else {
+    html += "<table><thead><tr><th>TraceID</th><th class='num'>Exchanges</th><th class='num'>Span ms</th>" +
+      "<th class='num'>Max gap ms</th><th>Participants</th></tr></thead><tbody>";
+    traces.forEach((t) => {
+      const parts = (t.pairs || []).map((p) => esc(p.source) + "→" + esc(p.destination)).join(", ");
+      const cls = state.selectedTrace === t.trace_id ? "selected" : "";
+      html += '<tr class="clickable ' + cls + '" data-t="' + esc(t.trace_id) + '"><td><code>' + esc(t.trace_id) +
+        '</code></td><td class="num">' + t.records + '</td><td class="num">' + t.span_ms +
+        '</td><td class="num">' + t.max_gap_ms + "</td><td>" + parts + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  // trace detail
+  if (state.selectedTrace) {
+    html += renderTraceDetail(state.selectedTrace);
+  }
+  el.innerHTML = html;
+  const clear = $("clearFilter");
+  if (clear) clear.addEventListener("click", () => {
+    state.directionFilter = null; renderPanelB(); renderPanelC();
+  });
+  el.querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const id = tr.dataset.t;
+      if (state.selectedTrace === id) {
+        state.selectedTrace = null; state.selectedTraceData = null;
+      } else {
+        state.selectedTrace = id;
+        loadTraceDetail(id, false);
+        return;
+      }
+      renderPanelC();
+    });
+  });
+}
+
+function renderTraceDetail(traceId) {
+  const d = state.selectedTraceData;
+  if (!d) return '<div class="detail"><h3>Trace ' + esc(traceId) + "</h3><div class='empty'>loading…</div></div>";
+  let html = '<div class="detail"><h3>Trace <code>' + esc(d.trace_id) + "</code> — observed grouping, not causality</h3>";
+  const recs = d.records || [];
+  const exchanges = recs.filter(isExchange).slice().sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  const others = recs.filter((r) => !isExchange(r));
+
+  // participants
+  const b = state.behavior;
+  const obs = b && b.traces ? b.traces.find((t) => t.trace_id === traceId) : null;
+  if (obs && obs.pairs && obs.pairs.length) {
+    html += "<h3>Participants (observed pairs)</h3><table><thead><tr><th>From</th><th>To</th>" +
+      "<th class='num'>Exchanges</th><th>First … Last</th></tr></thead><tbody>";
+    obs.pairs.forEach((p) => {
+      html += "<tr><td>" + esc(p.source) + "</td><td>" + esc(p.destination) + '</td><td class="num">' +
+        p.records + "</td><td>" + esc(fmtTs(p.first_observed)) + " … " + esc(fmtTs(p.last_observed)) + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  // observed exchange sequence
+  html += "<h3>Observed exchange sequence (" + exchanges.length + ")</h3>";
+  if (exchanges.length === 0) {
+    html += '<div class="empty">No completed http.request exchanges under this ID.</div>';
+  } else {
+    html += "<table><thead><tr><th class='num'>#</th><th>Time</th><th>From → To</th>" +
+      "<th class='num'>Duration ms</th><th class='num'>Interval ms</th><th class='num'>Status (as received)</th></tr></thead><tbody>";
+    let prev = 0;
+    exchanges.forEach((r, i) => {
+      let interval = "—";
+      if (r.timestamp > 0 && prev > 0) interval = String(r.timestamp - prev);
+      if (r.timestamp > 0) prev = r.timestamp;
+      html += "<tr><td class='num'>" + (i + 1) + "</td><td>" + esc(fmtTs(r.timestamp)) + "</td><td>" +
+        esc(r.source || "—") + " → " + esc(r.destination || "—") + '</td><td class="num">' +
+        (r.duration_ms || 0) + '</td><td class="num">' + interval + '</td><td class="num">' +
+        (r.status || "—") + "</td></tr>";
+    });
+    html += "</tbody></table>";
+    html += '<div class="note">Intervals are observations between consecutive timestamped exchanges — never proven happens-before. ' +
+      "Status is shown exactly as received; no success/error classification is rendered.</div>";
+  }
+
+  // other records under the trace (context, not exchanges)
+  if (others.length > 0) {
+    html += "<h3>Other records under this TraceID (" + others.length + ") — context, not exchanges</h3>";
+    html += "<table><thead><tr><th>Time</th><th>Event</th><th>Level</th><th>Service</th></tr></thead><tbody>";
+    others.forEach((r) => {
+      html += "<tr><td>" + esc(fmtTs(r.timestamp)) + "</td><td>" + esc(r.event) + "</td><td>" +
+        esc(r.level) + "</td><td>" + esc(r.service_id || "—") + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+  return html + "</div>";
+}
+
+function renderPanelD() {
+  const b = state.behavior;
+  const el = $("panelDContent");
+  if (!b) return;
+  const devs = b.deviations || [];
+  if (devs.length === 0) {
+    el.className = "empty";
+    el.textContent = "No deviation heuristic fired over the retained window — this is not a claim that no deviation is possible.";
+    return;
+  }
+  el.className = "";
+  let html = "<table><thead><tr><th>Kind</th><th>Scope</th><th>Evidence (statistical signal)</th></tr></thead><tbody>";
+  devs.forEach((dev, i) => {
+    let scope = "—";
+    if (dev.source || dev.destination) scope = esc(dev.source || "—") + " → " + esc(dev.destination || "—");
+    else if (dev.service) scope = "service: " + esc(dev.service);
+    else if (dev.trace_id) scope = "trace: " + esc(dev.trace_id);
+    html += '<tr class="clickable" data-i="' + i + '"><td><span class="badge warn">' + esc(dev.kind) +
+      '</span></td><td>' + scope + "</td><td>" + esc(dev.evidence) + "</td></tr>";
+  });
+  html += "</tbody></table>";
+  el.innerHTML = html;
+  el.querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const dev = devs[Number(tr.dataset.i)];
+      state.serviceHighlight = null;
+      if (dev.trace_id) {
+        // jump to the trace chain
+        state.directionFilter = null;
+        state.selectedTrace = dev.trace_id;
+        loadTraceDetail(dev.trace_id, false);
+        $("panelC").scrollIntoView({ behavior: "smooth" });
+      } else if (dev.source || dev.destination) {
+        // jump to the direction context
+        state.selectedTrace = null; state.selectedTraceData = null;
+        state.directionFilter = { source: dev.source || "", destination: dev.destination || "" };
+        $("panelB").scrollIntoView({ behavior: "smooth" });
+      } else if (dev.service) {
+        // highlight directions touching the service
+        state.selectedTrace = null; state.selectedTraceData = null;
+        state.directionFilter = null;
+        state.serviceHighlight = dev.service;
+        $("panelB").scrollIntoView({ behavior: "smooth" });
+      }
+      renderPanelB();
+      renderPanelC();
+    });
+  });
+}
+
+// ---- panel E: process reconstruction (Stage 9.10) ------------------------
+function renderPanelE() {
+  const p = state.processes;
+  const el = $("panelEContent");
+  if (!p) return;
+  let html = "";
+
+  // recurring patterns — observed direction shapes, frequency within the window
+  if (p.patterns && p.patterns.length) {
+    html += "<h3>Recurring patterns (observed direction shapes)</h3>";
+    html += "<table><thead><tr><th>Shape (From → To)</th><th class='num'>Processes</th>" +
+      "<th class='num'>Exchanges</th><th>First … Last</th></tr></thead><tbody>";
+    p.patterns.forEach((pat) => {
+      const shape = (pat.directions || []).map((d) => esc(d.from) + "→" + esc(d.to)).join(", ");
+      html += "<tr><td>" + shape + "</td><td class='num'>" + pat.processes +
+        "</td><td class='num'>" + pat.exchanges + "</td><td>" +
+        esc(fmtTs(pat.first_observed_ms)) + " … " + esc(fmtTs(pat.last_observed_ms)) + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  // process list
+  html += "<h3>Processes (TraceID groups, " + p.process_count + ")</h3>";
+  if (!p.processes || p.processes.length === 0) {
+    html += '<div class="empty">No completed exchanges in the retained window — no processes to reconstruct.</div>';
+  } else {
+    html += "<table><thead><tr><th>TraceID</th><th class='num'>Exchanges</th><th class='num'>Directions</th>" +
+      "<th class='num'>Span ms</th><th class='num'>Max gap ms</th></tr></thead><tbody>";
+    p.processes.forEach((proc) => {
+      const cls = state.selectedProcess === proc.trace_id ? "selected" : "";
+      html += '<tr class="clickable ' + cls + '" data-p="' + esc(proc.trace_id) + '"><td><code>' +
+        esc(proc.trace_id) + '</code></td><td class="num">' + proc.exchanges +
+        '</td><td class="num">' + proc.directions + '</td><td class="num">' + proc.span_ms +
+        '</td><td class="num">' + proc.max_gap_ms + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  // open process reconstruction
+  if (state.selectedProcess) {
+    html += renderProcessDetail(state.selectedProcess);
+  }
+  el.innerHTML = html;
+  el.querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const id = tr.dataset.p;
+      if (state.selectedProcess === id) {
+        state.selectedProcess = null; state.selectedProcessData = null;
+      } else {
+        state.selectedProcess = id;
+        loadProcessDetail(id, false);
+        return;
+      }
+      renderPanelE();
+    });
+  });
+}
+
+function renderProcessDetail(traceId) {
+  const d = state.selectedProcessData;
+  if (!d) return '<div class="detail"><h3>Process ' + esc(traceId) + "</h3><div class='empty'>loading…</div></div>";
+  let html = '<div class="detail"><h3>Process <code>' + esc(d.trace_id) +
+    "</code> — observed grouping, not causality</h3>";
+
+  const ex = d.exchanges || [];
+  if (ex.length === 0) {
+    html += '<div class="empty">No completed exchanges retained under this TraceID. ' +
+      "Absence of observation is not proof of absence.</div>";
+    html += "</div>";
+    return html;
+  }
+
+  // sequence with observed intervals (timeline)
+  html += "<h3>Observed exchange sequence (" + ex.length + ") — observed order, never causality</h3>";
+  html += "<table><thead><tr><th>#</th><th>From → To</th><th>Time</th>" +
+    "<th class='num'>Interval ms</th><th class='num'>Duration ms</th><th class='num'>Status</th></tr></thead><tbody>";
+  ex.forEach((e, i) => {
+    const interval = e.interval_ms_from_prev ? String(e.interval_ms_from_prev) : "—";
+    const dur = e.duration_ms ? String(e.duration_ms) : "—";
+    const status = e.status ? String(e.status) : "—";
+    html += "<tr><td class='num'>" + (i + 1) + "</td><td>" + esc(e.from) + " → " + esc(e.to) +
+      "</td><td>" + esc(fmtTs(e.timestamp)) + '</td><td class="num">' + interval +
+      '</td><td class="num">' + dur + '</td><td class="num">' + status + "</td></tr>";
+  });
+  html += "</tbody></table>";
+  html += '<div class="note">Interval = observed interval to the previous timestamped exchange (— = no interval data: first exchange, unplaced neighbour, or an observed 0 ms interval). Status 0 means "no status recorded", never a success claim.</div>';
+
+  // branches — distinct directions inside the process
+  if (d.branches && d.branches.length) {
+    html += "<h3>Branches (observed directions, " + d.branches.length + ")</h3>";
+    html += "<table><thead><tr><th>From</th><th>To</th><th class='num'>Exchanges</th>" +
+      "<th>First … Last</th></tr></thead><tbody>";
+    d.branches.forEach((b) => {
+      html += "<tr><td>" + esc(b.from) + "</td><td>" + esc(b.to) + '</td><td class="num">' +
+        b.exchanges + "</td><td>" + esc(fmtTs(b.first_observed_ms)) + " … " + esc(fmtTs(b.last_observed_ms)) + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  // visibility gaps — observed intervals only, never fabricated links
+  html += "<h3>Visibility gaps (observed intervals between consecutive timestamped exchanges)</h3>";
+  const gaps = d.gaps || [];
+  if (gaps.length === 0) {
+    html += '<div class="empty">No observed intervals between timestamped exchanges — nothing to report. This is not a claim about what happened between observations.</div>';
+  } else {
+    html += "<table><thead><tr><th>Between</th><th class='num'>Gap ms</th><th>From … To</th></tr></thead><tbody>";
+    gaps.forEach((g) => {
+      html += "<tr><td>" + esc(g.before_from) + " → " + esc(g.before_to) + " ⇢ " +
+        esc(g.after_from) + " → " + esc(g.after_to) + '</td><td class="num">' + g.duration_ms +
+        "</td><td>" + esc(fmtTs(g.start_ms)) + " … " + esc(fmtTs(g.end_ms)) + "</td></tr>";
+    });
+    html += "</tbody></table>";
+  }
+
+  html += '<div class="note">Span: <b>' + d.span_ms + " ms</b> · max gap: <b>" + d.max_gap_ms +
+    " ms</b>. The reconstruction is bounded by the retained window: records evicted before it " +
+    "never existed for this view.</div>";
+  html += "</div>";
+  return html;
+}
+
+// ---- wiring -------------------------------------------------------------
+$("refreshBtn").addEventListener("click", refresh);
+$("adminSecret").addEventListener("keydown", (e) => { if (e.key === "Enter") refresh(); });
+</script>
+</body>
+</html>
