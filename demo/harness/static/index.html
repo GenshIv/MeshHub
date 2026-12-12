@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MeshHub — demo console</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">MeshHub <span class="brand-sub" data-i18n="brand.sub">demo console · real transport</span></div>
+  <div class="header-right">
+    <label class="lang-switch">
+      <span data-i18n="lang.switch">Language</span>
+      <select id="lang-select" aria-label="Language">
+        <option value="en">English</option>
+        <option value="de">Deutsch</option>
+        <option value="pl">Polski</option>
+        <option value="ru">Русский</option>
+      </select>
+    </label>
+    <span id="hub-health" class="chip st-unknown">MeshHub: …</span>
+    <a id="hub-ui-link" href="#" target="_blank" rel="noopener"
+       data-i18n="hub.ui.link" data-i18n-title="hub.ui.link.title"
+       title="MeshHub built-in observability UI (asks for the admin secret; see demo/run.sh output)">MeshHub UI ↗</a>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="map-panel">
+    <div class="panel-head">
+      <h2 data-i18n="map.title">System map</h2>
+      <div class="legend">
+        <span><i class="dot dot-flight"></i><span data-i18n="legend.inflight">request in flight</span></span>
+        <span><i class="dot dot-ok"></i><span data-i18n="legend.ok">success</span></span>
+        <span><i class="dot dot-fail"></i><span data-i18n="legend.fail">failure</span></span>
+        <span><i class="dot dot-healthy"></i>healthy</span>
+        <span><i class="dot dot-offline"></i>offline</span>
+      </div>
+    </div>
+    <div id="map-wrap">
+      <svg id="map-svg" viewBox="0 0 1000 620" preserveAspectRatio="xMidYMid meet"></svg>
+      <div id="map-nodes"></div>
+    </div>
+    <p class="hint" data-i18n="map.hint">The Client → Shop segment is direct HTTP (outside MeshHub visibility). All service → MeshHub → service segments (including the Catalog → Partner API chain) are real requests through MeshHub. Animation is driven by actual events from the MeshHub observability window; per-leg microsecond durations are Shop measurements — MeshHub records whole milliseconds.</p>
+  </section>
+
+  <aside id="side-panel">
+    <section class="panel" id="scenario-panel">
+      <div class="panel-head"><h2 data-i18n="scenario.title">Scenario</h2></div>
+      <p class="hint" data-i18n="scenario.hint">Client request → Shop → parallel Catalog, Loyalty, Partner API calls through MeshHub → Payments → final response to the client.</p>
+      <button id="run-scenario" class="btn btn-primary" data-i18n="scenario.run">▶ Run scenario</button>
+      <div id="scenario-result"></div>
+    </section>
+
+    <section class="panel" id="services-panel">
+      <div class="panel-head"><h2 data-i18n="services.title">Services</h2></div>
+      <div id="services-list"></div>
+      <p class="hint" data-i18n="services.hint">Stop = real SIGTERM: the service deregisters from MeshHub and exits. Start = new process: registration + heartbeat.</p>
+    </section>
+  </aside>
+</main>
+
+<section class="panel" id="bottom-panel">
+  <nav id="tabs">
+    <button data-tab="timeline" class="tab-btn active" data-i18n="tabs.timeline">Timeline</button>
+    <button data-tab="traces" class="tab-btn" data-i18n="tabs.traces">TraceID</button>
+    <button data-tab="stats" class="tab-btn" data-i18n="tabs.stats">Statistics</button>
+  </nav>
+
+  <div id="tab-timeline" class="tab active">
+    <table class="data-table" id="timeline-table">
+      <thead><tr><th data-i18n="timeline.th.time">Time</th><th data-i18n="timeline.th.route">Route</th><th data-i18n="timeline.th.trace">TraceID</th><th data-i18n="timeline.th.status">Status</th><th data-i18n="timeline.th.duration" data-i18n-title="timeline.th.duration.title" title="MeshHub records whole milliseconds; local calls < 1 ms show 0">Duration</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="hint" id="timeline-empty" data-i18n="timeline.empty">No events yet. Run the scenario.</p>
+  </div>
+
+  <div id="tab-traces" class="tab">
+    <div class="traces-layout">
+      <div id="trace-list" class="trace-list"></div>
+      <div id="trace-detail" class="trace-detail"><p class="hint" data-i18n="trace.pick">Select a TraceID on the left.</p></div>
+    </div>
+  </div>
+
+  <div id="tab-stats" class="tab">
+    <div id="stats-content"></div>
+  </div>
+</section>
+
+<script src="/i18n.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
